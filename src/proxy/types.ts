@@ -25,7 +25,8 @@ export interface FileEntry {
    */
   hostHeader?: NiiHeader;
   previewBinaryCache?: Buffer;
-  sliceCache?: Map<string, { data: Buffer; timestamp: number; raw?: RawSliceMeta }>;
+  sliceCache?: Map<string, import('./planeBatch').CachedPlane>;
+  sliceBatches?: Map<string, import('./planeBatch').SliceBatchJob>;
   lodCache?: Map<number, { header: NiiHeader; data: Float32Array; timestamp: number }>;
   pendingLoad?: {
     promise: Promise<{ rawData: Uint8Array; header: NiiHeader | null }>;

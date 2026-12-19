@@ -51,13 +51,15 @@ export function extractAxialSliceFromRange(sliceBytes: Uint8Array, header: NiiHe
   return slice;
 }
 
+const littleEndianHost = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
+
 /** Little-endian typed view over the scratch buffer, or null for DataView. */
 function leTypedView(
   scratch: Buffer,
   bytes: number,
   header: NiiHeader,
 ): Uint8Array | Int8Array | Int16Array | Uint16Array | Int32Array | Uint32Array | Float32Array | Float64Array | null {
-  if (!header.littleEndian) return null;
+  if (!header.littleEndian || !littleEndianHost) return null;
   const bpv = Math.max(1, header.bitpix / 8);
   if (scratch.byteOffset % bpv !== 0) return null;
   switch (header.datatype) {
@@ -82,7 +84,181 @@ function leTypedView(
   }
 }
 
-/** A single file handle and an 8 MiB scratch budget, independent of volume depth. */
+/** A sampled preview keeps complete horizontal rows. A later fine request can
+ * copy those rows into its result and read only the missing z positions. */
+export interface PlaneRows {
+  planes: Array<Uint8Array | Float32Array>;
+  rowStep: number;
+}
+
+interface LocalPlaneOptions {
+  count: number;
+  rowStep: number;
+  colStep: number;
+  raw: boolean;
+  previous?: PlaneRows;
+}
+
+export function supportsRawSlice(h: NiiHeader): boolean {
+  return h.littleEndian && [2, 4, 256, 512].includes(h.datatype);
+}
+
+/**
+ * Read adjacent slices using one read-only handle. A coronal tile is a run of
+ * consecutive rows in one z plane. Sagittal tiles gather neighbouring columns
+ * from a contiguous slab that can span multiple z planes. Tiling bounds both
+ * memory and work between cancellation checks even for unusually wide files.
+ */
+export async function readLocalPlanes(
+  fsPath: string,
+  h: NiiHeader,
+  axis: string,
+  first: number,
+  timeIdx: number,
+  { count, rowStep, colStep, raw, previous }: LocalPlaneOptions,
+  signal?: AbortSignal,
+): Promise<PlaneRows | null> {
+  const { nx, ny, nz, voxOffset } = h;
+  const bpv = h.bytesPerVoxel || h.bitpix / 8;
+  const axial = axis === 'axial',
+    sagittal = axis === 'sagittal';
+  const limit = axial ? nz : sagittal ? nx : axis === 'coronal' ? ny : 0;
+  if (
+    !Number.isInteger(rowStep) ||
+    rowStep < 1 ||
+    !Number.isInteger(colStep) ||
+    colStep < 1 ||
+    !Number.isInteger(first) ||
+    first < 0 ||
+    first + count > limit ||
+    !Number.isInteger(count) ||
+    count < 1 ||
+    (axial && count !== 1) ||
+    !Number.isInteger(timeIdx) ||
+    timeIdx < 0 ||
+    timeIdx >= (h.nt || 1) ||
+    (raw && !supportsRawSlice(h))
+  )
+    return null;
+  signal?.throwIfAborted();
+  const width = Math.max(1, Math.floor((sagittal ? ny : nx) / colStep));
+  const height = Math.max(1, Math.floor((axial ? ny : nz) / rowStep));
+  // Input distances in voxels. Output coordinates always advance by one.
+  const strideX = (sagittal ? nx : 1) * colStep;
+  const strideY = (axial ? nx : nx * ny) * rowStep;
+  const across = axial ? nx * ny : sagittal ? 1 : nx;
+  const start = voxOffset + timepointByteOffset(h, timeIdx) + first * across * bpv;
+  const scaled = Number.isFinite(h.scl_slope) && h.scl_slope !== 0;
+  const slope = scaled ? h.scl_slope : 1;
+  const inter = scaled ? h.scl_inter || 0 : 0;
+  const fd = await fs.promises.open(fsPath, 'r');
+  try {
+    // Validate the requested frame before allocating any output planes.
+    const { size } = await fd.stat();
+    signal?.throwIfAborted();
+    if (voxOffset + (timeIdx + 1) * nx * ny * nz * bpv > size) throw new Error('Truncated NIfTI voxel data');
+    const planes = Array.from({ length: count }, () =>
+      raw ? new Uint8Array(width * height * bpv) : new Float32Array(width * height),
+    );
+    const targets = planes.map((p) => (raw && bpv === 2 ? new Uint16Array(p.buffer) : p));
+    const contiguous = strideY === width * strideX;
+    // A few independent positioned reads hide per-call latency on warm files.
+    // Four small coronal reads or two 1 MiB slabs never queue an entire stack.
+    const lanes = axial ? 1 : sagittal ? 2 : 4;
+    const cap = (1024 * 1024) / bpv;
+    const perRead = Math.min(count, 1 + Math.floor((cap - 1) / across));
+    const spread = (perRead - 1) * across;
+    const runWidth = contiguous ? width * height : width;
+    const maxSamples = Math.min(runWidth, 1 + Math.floor((cap - 1 - spread) / strideX));
+    const scratchBytes = ((maxSamples - 1) * strideX + spread + 1) * bpv;
+    const reusable =
+      previous && previous.planes.length === count && previous.rowStep > rowStep && previous.rowStep % rowStep === 0
+        ? previous
+        : undefined;
+
+    const tiles = function* () {
+      const length = width * (raw ? bpv : 1);
+      const reuseEvery = reusable ? reusable.rowStep / rowStep : Infinity;
+      for (let y = 0; y < height; ) {
+        const earlier = y / reuseEvery;
+        if (reusable && Number.isInteger(earlier) && (earlier + 1) * length <= reusable.planes[0].length) {
+          for (let p = 0; p < count; p++) {
+            planes[p].set(reusable.planes[p].subarray(earlier * length, (earlier + 1) * length), y * length);
+          }
+          y++;
+          continue;
+        }
+        // Axial rows and sagittal columns continue with the same stride on
+        // the next row. Do not merge across sampled or already resident rows.
+        const rows = contiguous ? Math.min(height - y, reuseEvery - (y % reuseEvery)) : 1;
+        for (let p = 0; p < count; p += perRead) {
+          const n = Math.min(perRead, count - p);
+          for (let x = 0; x < width * rows; x += maxSamples) {
+            const samples = Math.min(maxSamples, width * rows - x);
+            const position = start + (y * strideY + x * strideX + p * across) * bpv;
+            const bytes = ((samples - 1) * strideX + (n - 1) * across + 1) * bpv;
+            yield { p, n, dest: y * width + x, samples, position, bytes };
+          }
+        }
+        y += rows;
+      }
+    };
+
+    const queue = tiles();
+    let failed = false;
+    const read = async () => {
+      const scratch = Buffer.allocUnsafe(scratchBytes);
+      const view = new DataView(scratch.buffer, scratch.byteOffset, scratch.length);
+      const typed = raw
+        ? bpv === 2
+          ? new Uint16Array(scratch.buffer, scratch.byteOffset, scratchBytes / 2)
+          : scratch
+        : leTypedView(scratch, scratchBytes, h);
+      try {
+        while (!failed) {
+          signal?.throwIfAborted();
+          const next = queue.next();
+          if (next.done) return;
+          const { p, n, dest, samples, position, bytes } = next.value;
+          let offset = 0;
+          while (offset < bytes) {
+            const { bytesRead } = await fd.read(scratch, offset, bytes - offset, position + offset);
+            signal?.throwIfAborted();
+            if (!bytesRead) throw new Error('Truncated NIfTI voxel data');
+            offset += bytesRead;
+          }
+          for (let k = 0; k < n; k++) {
+            const out = targets[p + k],
+              base = k * across;
+            if (!typed) {
+              for (let i = 0; i < samples; i++)
+                out[dest + i] = decodeVoxel(scratch, (base + i * strideX) * bpv, h, view);
+            } else if (raw || (slope === 1 && inter === 0)) {
+              if (strideX === 1) out.set(typed.subarray(base, base + samples), dest);
+              else for (let i = 0; i < samples; i++) out[dest + i] = typed[base + i * strideX];
+            } else {
+              for (let i = 0; i < samples; i++) out[dest + i] = typed[base + i * strideX] * slope + inter;
+            }
+          }
+        }
+      } catch (err) {
+        failed = true;
+        throw err;
+      }
+    };
+    const jobs = Array.from(
+      { length: Math.min(lanes, contiguous && !reusable ? Math.ceil((width * height) / maxSamples) : height) },
+      read,
+    );
+    // Do not close the descriptor until every concurrent read has settled.
+    const results = await Promise.allSettled(jobs);
+    for (const result of results) if (result.status === 'rejected') throw result.reason;
+    return { planes, rowStep };
+  } finally {
+    await fd.close();
+  }
+}
+
 export async function extractLocalSlice(
   fsPath: string,
   header: NiiHeader,
@@ -92,81 +268,17 @@ export async function extractLocalSlice(
   factor = 1,
   signal?: AbortSignal,
 ): Promise<Float32Array | null> {
-  const { nx, ny, nz, voxOffset } = header;
-  if (!['axial', 'coronal', 'sagittal'].includes(axis)) return null;
-  const limit = axis === 'axial' ? nz : axis === 'coronal' ? ny : nx;
-  if (!Number.isInteger(idx) || idx < 0 || idx >= limit) return null;
-  const f = Math.max(1, Math.min(32, Math.floor(factor) || 1));
-  const width = axis === 'sagittal' ? ny : nx;
-  const height = axis === 'axial' ? ny : nz;
-  const w = Math.max(1, Math.floor(width / f)),
-    h = Math.max(1, Math.floor(height / f));
-  const out = new Float32Array(w * h);
-  const bpv = Math.max(1, header.bitpix / 8),
-    rowBytes = nx * bpv;
-  const scaled = Number.isFinite(header.scl_slope) && header.scl_slope !== 0;
-  const slope = scaled ? header.scl_slope : 1;
-  const inter = scaled ? header.scl_inter || 0 : 0;
-  const base = voxOffset + timepointByteOffset(header, timeIdx);
-  const fd = await fs.promises.open(fsPath, 'r');
-  const scratch = Buffer.allocUnsafe(Math.min(8 * 1024 * 1024, axis === 'sagittal' ? rowBytes * ny : rowBytes));
-  const read = async (position: number, bytes: number) => {
-    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-    let done = 0;
-    while (done < bytes) {
-      const r = await fd.read(scratch, done, bytes - done, position + done);
-      if (!r.bytesRead) throw new Error('Truncated NIfTI voxel data');
-      done += r.bytesRead;
-    }
-    return new DataView(scratch.buffer, scratch.byteOffset, bytes);
-  };
-  try {
-    for (let oy = 0; oy < h; oy++) {
-      if (axis !== 'sagittal') {
-        const z = axis === 'axial' ? idx : oy * f;
-        const y = axis === 'axial' ? oy * f : idx;
-        // Rows larger than the scratch budget are read in tiles.
-        for (let first = 0; first < w; ) {
-          const count = Math.min(w - first, Math.max(1, Math.floor(scratch.length / (f * bpv))));
-          const bytes = ((count - 1) * f + 1) * bpv;
-          const view = await read(base + ((z * ny + y) * nx + first * f) * bpv, bytes);
-          const typed = leTypedView(scratch, bytes, header);
-          for (let x = 0; x < count; x++) {
-            const i = x * f;
-            out[oy * w + first + x] = typed ? typed[i] * slope + inter : decodeVoxel(scratch, i * bpv, header, view);
-          }
-          first += count;
-        }
-      } else {
-        // Read bounded slabs within one axial plane, then select the column.
-        const rowsPerSlab = Math.max(1, Math.floor(scratch.length / rowBytes));
-        for (let firstY = 0; firstY < ny; firstY += rowsPerSlab) {
-          const rows = Math.min(rowsPerSlab, ny - firstY);
-          if (rowBytes > scratch.length) {
-            // Extremely wide data: pread the selected voxel instead of a row.
-            for (let y = firstY; y < firstY + rows; y++)
-              if (y % f === 0 && y / f < w) {
-                const view = await read(base + ((oy * f * ny + y) * nx + idx) * bpv, bpv);
-                const typed = leTypedView(scratch, bpv, header);
-                out[oy * w + y / f] = typed ? typed[0] * slope + inter : decodeVoxel(scratch, 0, header, view);
-              }
-          } else {
-            const bytes = rows * rowBytes;
-            const view = await read(base + (oy * f * ny + firstY) * rowBytes, bytes);
-            const typed = leTypedView(scratch, bytes, header);
-            for (let y = firstY; y < firstY + rows; y++)
-              if (y % f === 0 && y / f < w) {
-                const i = (y - firstY) * nx + idx;
-                out[oy * w + y / f] = typed ? typed[i] * slope + inter : decodeVoxel(scratch, i * bpv, header, view);
-              }
-          }
-        }
-      }
-    }
-    return out;
-  } finally {
-    await fd.close();
-  }
+  const step = Math.max(1, Math.min(32, Math.floor(factor) || 1));
+  const result = await readLocalPlanes(
+    fsPath,
+    header,
+    axis,
+    idx,
+    timeIdx,
+    { count: 1, rowStep: step, colStep: step, raw: false },
+    signal,
+  );
+  return result ? (result.planes[0] as Float32Array) : null;
 }
 
 export interface RawLocalSlice {
@@ -175,11 +287,7 @@ export interface RawLocalSlice {
   height: number;
 }
 
-/**
- * Same traversal as extractLocalSlice but returns the native little-endian
- * voxel bytes (8/16-bit only). This halves the slice payload for the common
- * int16 MRI/CT case; the client applies scl_slope / scl_inter.
- */
+/** Preserve native 8/16-bit little-endian bit patterns for the raw relay. */
 export async function extractLocalSliceRaw(
   fsPath: string,
   header: NiiHeader,
@@ -189,78 +297,22 @@ export async function extractLocalSliceRaw(
   factor = 1,
   signal?: AbortSignal,
 ): Promise<RawLocalSlice | null> {
-  const { nx, ny, nz, voxOffset } = header;
-  if (!['axial', 'coronal', 'sagittal'].includes(axis)) return null;
-  const limit = axis === 'axial' ? nz : axis === 'coronal' ? ny : nx;
-  if (!Number.isInteger(idx) || idx < 0 || idx >= limit) return null;
-  const bpv = Math.max(1, header.bitpix / 8);
-  if (![2, 4, 256, 512].includes(header.datatype) || bpv > 2 || !header.littleEndian) return null;
-
-  const f = Math.max(1, Math.min(32, Math.floor(factor) || 1));
-  const width = axis === 'sagittal' ? ny : nx;
-  const height = axis === 'axial' ? ny : nz;
-  const w = Math.max(1, Math.floor(width / f)),
-    h = Math.max(1, Math.floor(height / f));
-  const out = new Uint8Array(w * h * bpv);
-  const rowBytes = nx * bpv;
-  const base = voxOffset + timepointByteOffset(header, timeIdx);
-  const fd = await fs.promises.open(fsPath, 'r');
-  const scratch = Buffer.allocUnsafe(Math.min(8 * 1024 * 1024, axis === 'sagittal' ? rowBytes * ny : rowBytes));
-
-  const read = async (position: number, bytes: number) => {
-    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-    let done = 0;
-    while (done < bytes) {
-      const r = await fd.read(scratch, done, bytes - done, position + done);
-      if (!r.bytesRead) throw new Error('Truncated NIfTI voxel data');
-      done += r.bytesRead;
-    }
+  const step = Math.max(1, Math.min(32, Math.floor(factor) || 1));
+  const result = await readLocalPlanes(
+    fsPath,
+    header,
+    axis,
+    idx,
+    timeIdx,
+    { count: 1, rowStep: step, colStep: step, raw: true },
+    signal,
+  );
+  if (!result) return null;
+  return {
+    data: result.planes[0] as Uint8Array,
+    width: Math.max(1, Math.floor((axis === 'sagittal' ? header.ny : header.nx) / step)),
+    height: Math.max(1, Math.floor((axis === 'axial' ? header.ny : header.nz) / step)),
   };
-  const copyVoxel = (src: number, dstIndex: number) => {
-    const dst = dstIndex * bpv;
-    for (let b = 0; b < bpv; b++) out[dst + b] = scratch[src + b];
-  };
-
-  try {
-    for (let oy = 0; oy < h; oy++) {
-      if (axis !== 'sagittal') {
-        const z = axis === 'axial' ? idx : oy * f;
-        const y = axis === 'axial' ? oy * f : idx;
-        for (let first = 0; first < w; ) {
-          const count = Math.min(w - first, Math.max(1, Math.floor(scratch.length / (f * bpv))));
-          const bytes = ((count - 1) * f + 1) * bpv;
-          await read(base + ((z * ny + y) * nx + first * f) * bpv, bytes);
-          if (f === 1) {
-            out.set(scratch.subarray(0, count * bpv), (oy * w + first) * bpv);
-          } else {
-            for (let x = 0; x < count; x++) copyVoxel(x * f * bpv, oy * w + first + x);
-          }
-          first += count;
-        }
-      } else {
-        const rowsPerSlab = Math.max(1, Math.floor(scratch.length / rowBytes));
-        for (let firstY = 0; firstY < ny; firstY += rowsPerSlab) {
-          const rows = Math.min(rowsPerSlab, ny - firstY);
-          if (rowBytes > scratch.length) {
-            for (let y = firstY; y < firstY + rows; y++)
-              if (y % f === 0 && y / f < w) {
-                await read(base + ((oy * f * ny + y) * nx + idx) * bpv, bpv);
-                copyVoxel(0, oy * w + y / f);
-              }
-          } else {
-            await read(base + (oy * f * ny + firstY) * rowBytes, rows * rowBytes);
-            for (let y = firstY; y < firstY + rows; y++)
-              if (y % f === 0 && y / f < w) {
-                copyVoxel(((y - firstY) * nx + idx) * bpv, oy * w + y / f);
-              }
-          }
-        }
-      }
-    }
-    return { data: out, width: w, height: h };
-  } finally {
-    await fd.close();
-  }
 }
 
 export async function extractCoronalSliceFromRange(

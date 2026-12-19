@@ -43,7 +43,7 @@ export async function fetchWithRetry(
       if (resp.ok || resp.status === 206) return resp;
       const shouldRetryStatus = resp.status === 408 || resp.status === 425 || resp.status === 429 || resp.status >= 500;
       if (shouldRetryStatus && attempt < retries - 1) {
-        await sleep(RETRY_DELAY_BASE * Math.pow(2, attempt));
+        await sleep(RETRY_DELAY_BASE * Math.pow(2, attempt), signal);
         continue;
       }
       return resp;
@@ -51,15 +51,26 @@ export async function fetchWithRetry(
       lastErr = asError(err);
       if (isAbortError(err)) throw err;
       if (attempt < retries - 1) {
-        await sleep(RETRY_DELAY_BASE * Math.pow(2, attempt));
+        await sleep(RETRY_DELAY_BASE * Math.pow(2, attempt), signal);
       }
     }
   }
   throw lastErr || new Error('Fetch failed after retries');
 }
 
-export function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    throwIfAborted(signal);
+    const cancel = () => {
+      clearTimeout(timer);
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', cancel);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', cancel, { once: true });
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -121,23 +132,29 @@ export async function readBodyWithWatchdog(
   const reader = resp.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
-  for (;;) {
-    throwIfAborted(signal);
-    let result: ReadableStreamReadResult<Uint8Array>;
-    try {
-      result = await readStreamChunkWithWatchdog(reader, idleMs);
-    } catch (err) {
-      try {
-        await reader.cancel();
-      } catch {
-        /* stream already gone */
-      }
-      throw err;
+  // The header watchdog releases its signal bridge at TTFB. Interrupt a
+  // pending body read directly, even if the next packet never arrives.
+  const cancel = () => {
+    void reader.cancel(signal?.reason).catch(() => {});
+  };
+  signal?.addEventListener('abort', cancel, { once: true });
+  try {
+    for (;;) {
+      throwIfAborted(signal);
+      const result = await readStreamChunkWithWatchdog(reader, idleMs);
+      throwIfAborted(signal);
+      if (result.done) break;
+      chunks.push(result.value);
+      total += result.value.byteLength;
+      onProgress?.(total);
     }
-    if (result.done) break;
-    chunks.push(result.value);
-    total += result.value.byteLength;
-    onProgress?.(total);
+  } catch (err) {
+    cancel();
+    throwIfAborted(signal);
+    throw err;
+  } finally {
+    signal?.removeEventListener('abort', cancel);
+    reader.releaseLock();
   }
   if (chunks.length === 1) return chunks[0];
   const out = new Uint8Array(total);
@@ -175,7 +192,14 @@ export async function fetchHeadersWatchdog(
   }, idleMs);
 
   try {
-    return await fetch(url, { ...init, signal: ctrl.signal });
+    // Range probes and follow-up reads bypass fetchWithRetry. Keep the
+    // proxy's background queue active without adding headers to direct URLs.
+    const headers = new Headers(init.headers);
+    const proxy = /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\//.test(url) || /\/[\w-]{24}\/file\//.test(url);
+    if (proxy && url.includes('/file/') && !headers.has('X-NiftiSpy-Priority')) {
+      headers.set('X-NiftiSpy-Priority', volumeFetchPriority);
+    }
+    return await fetch(url, { ...init, headers, signal: ctrl.signal });
   } catch (err) {
     if (timedOut) throw makeIdleError();
     throw err;
@@ -192,21 +216,24 @@ export async function fetchHeadersWatchdog(
  */
 async function fetchRangeWatchdog(
   url: string,
-  headers: Record<string, string>,
+  start: number,
+  end: number,
   idleMs: number,
   signal?: AbortSignal,
+  onProgress?: () => void,
 ): Promise<Uint8Array> {
-  const resp = await fetchHeadersWatchdog(url, { headers }, idleMs, signal);
+  const resp = await fetchHeadersWatchdog(url, { headers: { Range: `bytes=${start}-${end}` } }, idleMs, signal);
 
-  if (!resp.ok) {
+  const range = resp.headers.get('Content-Range');
+  if (resp.status !== 206 || (range && !range.toLowerCase().startsWith(`bytes ${start}-${end}/`))) {
     try {
       await resp.body?.cancel();
     } catch {
       /* ignore */
     }
-    throw new Error(`HTTP ${resp.status}`);
+    throw new Error(`Unexpected range response (HTTP ${resp.status})`);
   }
-  return readBodyWithWatchdog(resp, idleMs, signal);
+  return readBodyWithWatchdog(resp, idleMs, signal, onProgress);
 }
 
 /**
@@ -220,17 +247,20 @@ export async function fetchRangeBytesWithRetry(
   idleMs: number,
   signal?: AbortSignal,
   retries: number = MAX_RETRIES,
+  onProgress?: () => void,
 ): Promise<Uint8Array> {
   let lastErr: Error | null = null;
   for (let attempt = 0; attempt < retries; attempt++) {
     throwIfAborted(signal);
     try {
-      return await fetchRangeWatchdog(url, { Range: `bytes=${start}-${end}` }, idleMs, signal);
+      const bytes = await fetchRangeWatchdog(url, start, end, idleMs, signal, onProgress);
+      if (bytes.length !== end - start + 1) throw new Error('Range length mismatch');
+      return bytes;
     } catch (err) {
       if (isAbortError(err)) throw err;
       lastErr = asError(err);
       if (attempt < retries - 1) {
-        await sleep(RETRY_DELAY_BASE * Math.pow(2, attempt));
+        await sleep(RETRY_DELAY_BASE * Math.pow(2, attempt), signal);
       }
     }
   }

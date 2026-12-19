@@ -754,7 +754,8 @@ export class NiiEditorProvider implements vscode.CustomReadonlyEditorProvider {
             );
           }
         } catch (err) {
-          if (!fb.signal.aborted) await fb.webview.postMessage({ type: 'loadError', message: errorMessage(err) });
+          if (!fb.signal.aborted)
+            await fb.webview.postMessage({ type: 'loadError', loadId, message: errorMessage(err) });
         } finally {
           this.pendingFallbacks.delete(loadId);
         }

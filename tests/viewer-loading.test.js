@@ -23,6 +23,7 @@ function viewer(overrides = {}) {
     toFloat32Array: codec.toFloat32Array, sliceHasSignal: codec.sliceHasSignal,
     timeIdx:0,measureClickPending:null,measureDragStart:null,isAbortError:e=>e.name==='AbortError',
     images: [image()], activeImageIdx: 0, header: null, volumeData: null,
+    resetHostSliceState: noop, interactiveAxes: new Set(),
     fullVolumeLoaded: false, fileName: 'remote.nii.gz', fileUrl: 'http://localhost/file/1',
     directUrl: '', dataSlope: 1, dataInter: 0, globalMin: 0, globalMax: 1,
     colormap: 'gray', sliceIdx: { axial: 0, coronal: 0, sagittal: 0 },
@@ -234,4 +235,21 @@ test('background gzip download keeps the visible host preview instead of resetti
   });
   await ctx.ensureImageData(0, 'active', 'auto');
   assert.deepEqual(duringDownload, { axial: 2, value: 7 });
+});
+
+test('single-file SSH NIfTI uses a bounded host stream for eligible active loads only',async()=>{
+  for (const gzip of [true,false]) {
+    const img=image({name:gzip?'large.nii.gz':'raw.nii',header:hdr,route:{hostOnly:true,gzip}});
+    let requests=0;
+    const ctx=viewer({images:[img],shouldAutoloadFullVolume:()=>true,requestHostVolume:async()=>requests++});
+    await ctx.ensureImageData(0,'background');
+    assert.equal(requests,0);
+    await ctx.ensureImageData(0,'active');
+    assert.equal(requests,1);
+    ctx.shouldAutoloadFullVolume=()=>false;
+    await ctx.ensureImageData(0,'active');
+    assert.equal(requests,1);
+    await ctx.ensureImageData(0,'active','user');
+    assert.equal(requests,2);
+  }
 });

@@ -105,6 +105,8 @@ test('a highly compressed remote gzip volume gets a host preview instead of a pr
   const ok = await new LocalVolumeLoader(host).tryRemoteSshHttpLoad({ postMessage: async m => { messages.push(m); return true; } }, 'wv', 'load', uri, uri.fsPath, compressed.length, 'v1', new AbortController().signal);
   assert.equal(ok, true);
   assert.equal(messages[0].type, 'remoteSliceMode', 'compressed byte size must not suppress the first host preview');
+  assert.equal(messages[0].hostOnly, true);
+  assert.equal(messages[0].url, 'niftispy://host/file/1');
   assert.ok(messages[0].previewFrame, 'the first image travels as one binary frame');
   const frame = messages[0].previewFrameGzip
     ? gunzipSync(Buffer.from(messages[0].previewFrame))

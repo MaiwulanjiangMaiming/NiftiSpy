@@ -5,7 +5,7 @@
  */
 export const SLICE_MODE_MIN_BYTES = 2 * 1024 * 1024;
 
-/** Above this size, never auto-download the full volume on a remote link. */
+/** Default remote limit without verified compressed volume geometry. */
 export const LARGE_FILE_BYTES = 80 * 1024 * 1024;
 
 export type LinkQuality = 'high' | 'medium' | 'low';
@@ -22,6 +22,9 @@ export function shouldAutoloadFullVolume(opts: {
   fileSize: number;
   sliceMode: boolean;
   quality: LinkQuality;
+  gzip?: boolean;
+  expandedBytes?: number;
+  deviceMemoryGiB?: number;
 }): boolean {
   const { policy, fileSize, sliceMode, quality } = opts;
   if (policy === 'manual') return false;
@@ -30,7 +33,18 @@ export function shouldAutoloadFullVolume(opts: {
 
   const small = fileSize > 0 && fileSize <= SLICE_MODE_MIN_BYTES;
   const large = fileSize <= 0 || fileSize > LARGE_FILE_BYTES;
-  if (small || !sliceMode) return true;
-  if (large || quality === 'low') return false;
-  return true;
+  if (!sliceMode) return true;
+  if (opts.gzip && opts.expandedBytes !== undefined) {
+    // Count expanded voxels, not just compressed traffic. Leave room for
+    // the worker, active render buffers and other editors.
+    const maxMiB = Math.min(512, (opts.deviceMemoryGiB || 8) * 64);
+    if (
+      !Number.isSafeInteger(opts.expandedBytes) ||
+      opts.expandedBytes <= 0 ||
+      opts.expandedBytes > maxMiB * 1024 * 1024
+    )
+      return false;
+    return fileSize > 0 && fileSize <= 192 * 1024 * 1024 && (small || quality !== 'low');
+  }
+  return small || (!large && quality !== 'low');
 }

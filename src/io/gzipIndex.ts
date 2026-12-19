@@ -1,4 +1,8 @@
 import * as fs from 'fs';
+import * as path from 'path';
+import { createHash, randomUUID } from 'crypto';
+import { createGunzip } from 'zlib';
+import { gzipCacheDirectory, prepareCacheDirectory } from './gzipUnpack';
 import {
   ZStream,
   zlibInflateInit2,
@@ -27,7 +31,7 @@ const WINDOW_SIZE = 32768;
 const IN_CHUNK = 256 * 1024;
 const OUT_CHUNK = 64 * 1024;
 const INDEX_MAGIC = Buffer.from('NSPI');
-const INDEX_VERSION = 2;
+const INDEX_VERSION = 3;
 
 export function gzipHeaderLength(buf: Uint8Array): number {
   if (buf.length < 10 || buf[0] !== 0x1f || buf[1] !== 0x8b) {
@@ -55,16 +59,16 @@ export function gzipHeaderLength(buf: Uint8Array): number {
 
 function updateWindow(window: Buffer, filled: number, chunk: Uint8Array): number {
   if (chunk.length >= WINDOW_SIZE) {
-    Buffer.from(chunk.subarray(chunk.length - WINDOW_SIZE)).copy(window);
+    window.set(chunk.subarray(chunk.length - WINDOW_SIZE));
     return WINDOW_SIZE;
   }
   if (filled + chunk.length <= WINDOW_SIZE) {
-    Buffer.from(chunk).copy(window, filled);
+    window.set(chunk, filled);
     return filled + chunk.length;
   }
   const keep = WINDOW_SIZE - chunk.length;
   window.copyWithin(0, filled - keep, filled);
-  Buffer.from(chunk).copy(window, keep);
+  window.set(chunk, keep);
   return WINDOW_SIZE;
 }
 
@@ -84,6 +88,44 @@ function primeInflate(strm: InstanceType<typeof ZStream>, bits: number, prevByte
   strm.state.bits = bits;
 }
 
+// A coronal or sagittal request for frame zero spans almost the entire
+// gzip stream. Use native zlib off the JS thread when a checkpoint would
+// skip very little. For axial planes / later frames, keep true random reads.
+async function scanFromStart(
+  file: string,
+  start: number,
+  end: number,
+  visit: (offset: number, bytes: Uint8Array) => void | Promise<void>,
+  signal?: AbortSignal,
+): Promise<void> {
+  signal?.throwIfAborted();
+  const input = fs.createReadStream(file, { highWaterMark: 1024 ** 2, signal });
+  const inflate = createGunzip({ chunkSize: 256 * 1024 });
+  const abort = () => inflate.destroy(new DOMException('Aborted', 'AbortError'));
+  signal?.addEventListener('abort', abort, { once: true });
+  input.on('error', (e) => inflate.destroy(e));
+  input.pipe(inflate);
+  let offset = 0;
+  try {
+    for await (const chunk of inflate) {
+      signal?.throwIfAborted();
+      const from = Math.max(start, offset);
+      const to = Math.min(end, offset + chunk.length);
+      if (from < to) {
+        const result = visit(from, chunk.subarray(from - offset, to - offset));
+        if (result) await result;
+      }
+      signal?.throwIfAborted();
+      offset += chunk.length;
+      if (offset >= end) break;
+    }
+  } finally {
+    signal?.removeEventListener('abort', abort);
+    input.destroy();
+    inflate.destroy();
+  }
+}
+
 export class GzipIndex {
   gzipHeaderLength = 10;
   entries: GzipIndexEntry[] = [];
@@ -93,6 +135,9 @@ export class GzipIndex {
     signal?: AbortSignal,
     onProgress?: (pct: number) => void,
     onOutput?: (chunk: Uint8Array, decompressedOffset: number) => void | Promise<void>,
+    // A synchronous collector can consume a borrowed chunk before the next
+    // inflate call. The public default still gives callbacks owned bytes.
+    borrowOutput = false,
   ): Promise<GzipIndex> {
     const stat = await fs.promises.stat(fsPath);
     const fd = await fs.promises.open(fsPath, 'r');
@@ -100,7 +145,7 @@ export class GzipIndex {
       const head = Buffer.alloc(Math.min(1024, stat.size));
       const { bytesRead: headRead } = await fd.read(head, 0, head.length, 0);
       const headerLen = gzipHeaderLength(head.subarray(0, headRead));
-      return await inflateAndIndex(fd, stat.size, headerLen, signal, onProgress, onOutput);
+      return await inflateAndIndex(fd, stat.size, headerLen, signal, onProgress, onOutput, borrowOutput);
     } finally {
       await fd.close();
     }
@@ -124,6 +169,9 @@ export class GzipIndex {
     if (entries.length === 0) {
       throw new Error('Empty gzip index');
     }
+
+    const span = end - start;
+    if (span >= 4 * 1024 ** 2 && start <= span / 8) return scanFromStart(fsPath, start, end, onChunk, signal);
 
     let best = entries[0];
     for (let i = 1; i < entries.length; i++) {
@@ -231,7 +279,7 @@ export class GzipIndex {
       start,
       end,
       (abs, chunk) => {
-        Buffer.from(chunk).copy(result, abs - start);
+        result.set(chunk, abs - start);
         written = Math.max(written, abs - start + chunk.length);
       },
       signal,
@@ -310,6 +358,7 @@ async function inflateAndIndex(
   signal: AbortSignal | undefined,
   onProgress: ((pct: number) => void) | undefined,
   onOutput: ((chunk: Uint8Array, decompressedOffset: number) => void | Promise<void>) | undefined,
+  borrowOutput: boolean,
 ): Promise<GzipIndex> {
   const index = new GzipIndex();
   index.gzipHeaderLength = headerLen;
@@ -360,7 +409,10 @@ async function inflateAndIndex(
       if (got > 0) {
         const chunk = outBuf.subarray(0, got);
         winFill = updateWindow(window, winFill, chunk);
-        if (onOutput) await onOutput(Buffer.from(chunk), produced);
+        if (onOutput) {
+          const result = onOutput(borrowOutput ? chunk : Buffer.from(chunk), produced);
+          if (result) await result;
+        }
         produced += got;
       }
 
@@ -398,55 +450,54 @@ async function inflateAndIndex(
   return index;
 }
 
-export function getIndexCachePath(fsPath: string): string {
-  return fsPath + '.niftispy-index';
+// Explicit index persistence for tooling. Normal proxy fallback is RAM-only.
+// Never inspect a legacy sidecar or create files in the image directory.
+export function getIndexCachePath(fsPath: string, directory?: string): string {
+  const key = createHash('sha256').update(path.resolve(fsPath)).digest('hex');
+  return path.join(gzipCacheDirectory(directory), key + '.niftispy-index');
 }
 
-export async function loadCachedIndex(fsPath: string): Promise<GzipIndex | null> {
-  const cachePath = getIndexCachePath(fsPath);
+export async function loadCachedIndex(fsPath: string, directory?: string): Promise<GzipIndex | null> {
+  const cachePath = getIndexCachePath(fsPath, directory);
   try {
-    const [fileStat, cacheStat] = await Promise.all([fs.promises.stat(fsPath), fs.promises.stat(cachePath)]);
-    if (cacheStat.mtimeMs < fileStat.mtimeMs) return null;
+    if (!(await prepareCacheDirectory(fsPath, path.dirname(cachePath), false))) return null;
+    const [fileStat, cacheStat] = await Promise.all([fs.promises.stat(fsPath), fs.promises.lstat(cachePath)]);
+    if (!cacheStat.isFile() || cacheStat.mtimeMs < fileStat.mtimeMs || cacheStat.size > 128 * 1024 ** 2) return null;
     const data = await fs.promises.readFile(cachePath);
-    if (data.length < 20) return null;
-    if (data.compare(INDEX_MAGIC, 0, 4, 0, 4) !== 0) return null;
-
-    let off = 0;
-    off += 4; // magic, already checked
-    const version = data.readUInt16LE(off);
-    off += 2;
-    if (version !== INDEX_VERSION) return null;
-    const cachedFileSize = Number(data.readBigUInt64LE(off));
-    off += 8;
-    const cachedMtimeMs = data.readDoubleLE(off);
-    off += 8;
-    if (cachedFileSize !== fileStat.size || Math.abs(cachedMtimeMs - fileStat.mtimeMs) > 1) {
+    if (data.length < 30 || !data.subarray(0, 4).equals(INDEX_MAGIC) || data.readUInt16LE(4) !== INDEX_VERSION)
       return null;
-    }
-    return GzipIndex.deserializeIndex(data.subarray(off));
+    if (
+      Number(data.readBigUInt64LE(6)) !== fileStat.size ||
+      data.readDoubleLE(14) !== fileStat.mtimeMs ||
+      data.readDoubleLE(22) !== fileStat.ctimeMs
+    )
+      return null;
+    return GzipIndex.deserializeIndex(data.subarray(30));
   } catch {
     return null;
   }
 }
 
-export async function saveCachedIndex(fsPath: string, index: GzipIndex): Promise<void> {
-  const cachePath = getIndexCachePath(fsPath);
+export async function saveCachedIndex(fsPath: string, index: GzipIndex, directory?: string): Promise<void> {
+  const cachePath = getIndexCachePath(fsPath, directory);
+  if (!(await prepareCacheDirectory(fsPath, path.dirname(cachePath)))) return;
+  const temporary = cachePath + '.' + randomUUID() + '.tmp';
   try {
     const stat = await fs.promises.stat(fsPath);
-    const indexData = index.serializeIndex();
-    const buf = Buffer.alloc(4 + 2 + 8 + 8 + indexData.length);
-    let off = 0;
-    INDEX_MAGIC.copy(buf, off);
-    off += 4;
-    buf.writeUInt16LE(INDEX_VERSION, off);
-    off += 2;
-    buf.writeBigUInt64LE(BigInt(stat.size), off);
-    off += 8;
-    buf.writeDoubleLE(stat.mtimeMs, off);
-    off += 8;
-    indexData.copy(buf, off);
-    await fs.promises.writeFile(cachePath, buf, { mode: 0o600 });
+    const metadata = Buffer.alloc(30);
+    INDEX_MAGIC.copy(metadata);
+    metadata.writeUInt16LE(INDEX_VERSION, 4);
+    metadata.writeBigUInt64LE(BigInt(stat.size), 6);
+    metadata.writeDoubleLE(stat.mtimeMs, 14);
+    metadata.writeDoubleLE(stat.ctimeMs, 22);
+    await fs.promises.writeFile(temporary, Buffer.concat([metadata, index.serializeIndex()]), {
+      mode: 0o600,
+      flag: 'wx',
+    });
+    await fs.promises.rename(temporary, cachePath);
   } catch {
-    // Sidecar write is best-effort; a missing cache just rebuilds next time.
+    // An unavailable private cache directory must never force a source sidecar.
+  } finally {
+    await fs.promises.unlink(temporary).catch(() => {});
   }
 }

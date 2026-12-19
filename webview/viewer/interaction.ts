@@ -27,6 +27,7 @@ export interface InteractionViewState {
 }
 
 export interface SliceFrameView {
+  approximate?: boolean;
   factor: number;
   index?: number;
   time?: number;
@@ -1235,6 +1236,10 @@ export function setupInteraction(host: InteractionHost): void {
             host.volumeData[(((host.timeIdx || 0) * nz + pz) * ny + py) * nx + px] * host.dataSlope + host.dataInter;
         } else {
           const frame = host.currentSlices[axis];
+          if (frame?.approximate) {
+            coordEl.textContent = 'Preview…';
+            return;
+          }
           const geometry = host.getAxisGeometry(axis);
           if (
             frame &&

@@ -2,6 +2,16 @@
 
 All notable changes to NiftiSpy will be documented in this file.
 
+## [3.3.0] - 2026-12-19
+
+### Remote viewing
+
+- Added bounded navigation previews for three-axis scrolling with exact on-stop replacement. Kept slice position, time and window settings when the full image arrives.
+- Streamed eligible NIfTI gzip files over the VS Code host connection. Full-volume requests respect manual mode, adaptive size limits and the active image.
+- Shared reads for nearby orthogonal planes, bounded speculative rendering and avoided redundant whole-volume copies. Reduced worker progress chatter on streaming and parallel transfers.
+- Checked the source and unpacked cache identities before reuse, rebuilt older entries and protected active readers from eviction.
+- Added regression coverage for rapid reversals, missing navigation data, 4D frames, shared reads, interrupted transfers and cache replacement.
+
 ## [3.2.0] - 2026-12-18
 
 ### Fixed

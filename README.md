@@ -153,10 +153,11 @@ NiftiSpy uses a preview-first pipeline so large images become viewable quickly b
 4. Full-volume loading runs in workers and is debounced during rapid image switching.
 5. Slice requests, cached volumes, and cleanup logic reduce repeated decode and transfer cost.
 
-For Remote-SSH `.nii.gz` files, the host builds a seekable cache in one streaming decompression pass. Later slices read from that cache; only the requested plane crosses the tunnel. Server-side downsampling reduces interactive slice payloads. Full-resolution source volumes retain their original data.
+Remote-SSH single-file NIfTI (`.nii` and `.nii.gz`) uses the host connection for previews, exact planes and optional full-volume data. The viewer can start before a forwarded HTTP port is available.
 
-The Remote-SSH relay sends only the data needed for the current view.
-
+- **Scrolling.** For gzip files with `enableLOD`, the host samples a navigation volume of up to 3 MiB from timepoint zero. A plane marked **Preview** interpolates between sampled planes. Numeric readouts and export wait for exact data. After roughly 75 ms without input, the viewer requests the selected plane at full resolution. Cached exact planes take precedence. Other timepoints and missing grids use on-demand reads.
+- **Loading.** Adaptive mode may download up to 192 MiB of remote gzip in the background when the header fits the memory limit. The expanded limit is 512 MiB or 64 MiB per GiB of browser-reported memory, whichever is smaller. A known slow link keeps files above 2 MiB on demand. Set `fullVolumePolicy` to `manual` to control full downloads.
+- **Caching.** The host prepares seekable gzip data in a private cache. The first open after upgrading may rebuild old entries. Large decoded volumes above 64 MiB skip the browser's persistent whole-volume cache. Run `npm run bench:planes` to benchmark contiguous coronal and sagittal reads locally.
 - **Native planes instead of expanded Float32.** The host asks the proxy for the native int8/int16 plane and gzips it for the tunnel (2–4× fewer bytes than Float32 before compression; the proxy only keeps the compressed body when it is smaller). The webview inflates and expands it with `decodeRawSlice`. Float32 sources still fall back to gzipped Float32.
 - **Client-side LRU cache.** Recently displayed planes are kept in the webview, so scrolling back and the full-resolution upgrade after a scroll burst hit memory instead of another SSH round trip. The cache is bounded by decoded bytes and entries, is cleared when the image/transport changes, and is seeded with the planes the initial preview already downloaded.
 - **Direction-aware predictive prefetch.** After the visible plane resolves, the viewer plans a nearest-first window ahead of the wheel using the measured link budget (roughly 150 ms of bandwidth, capped at 4 planes). A reversal or a jump cancels prefetches that are no longer ahead. The host aborts the corresponding loopback request, and the proxy's response-close hook stops the extraction.
@@ -273,7 +274,7 @@ npm run package
 
 ## Version
 
-- Project version `3.2.0`
+- Project version `3.3.0`
 
 For release notes, see [CHANGELOG.md](CHANGELOG.md).
 

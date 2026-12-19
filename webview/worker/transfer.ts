@@ -4,11 +4,9 @@ import { volumeView, sampleRange } from '../../src/nifti/voxelData';
  * decompression, early preview emission, raw volume parsing and the
  * `loadVolume` / `loadVolumeFromData` entry points.
  *
- * All mutable worker state stays in `worker.ts`; this module only reads and
- * writes it through the live maps/sets exposed by `TransferHost`.
+ * Worker state is shared through the live maps/sets exposed by `TransferHost`.
  */
-import { gunzip } from 'fflate';
-import { parseNiiHeader, type NiiHeader } from '../nii-parser';
+import type { NiiHeader } from '../nii-parser';
 import {
   MAX_RETRIES,
   RETRY_DELAY_BASE,
@@ -25,7 +23,15 @@ import {
   throwIfAborted,
 } from './net';
 import { computeAdaptiveParams, computeProbeSize } from './adaptive';
-import { makeByteWriter, nativeDecompressFromBuffer } from './decompress';
+import {
+  allocateVolume,
+  writeVoxelRange,
+  chunkedInput,
+  gzipDecoder,
+  VolumeStream,
+  volumeBytes,
+  type VolumeBytes,
+} from './decompress';
 import { asError, isAbortError } from '../../src/errors';
 
 /** Everything the transfer engine needs from the worker message loop. */
@@ -33,7 +39,6 @@ export interface TransferHost {
   getHeadCache(): Map<string, { totalSize: number; acceptRanges: boolean }>;
   getVolumeControllers(): Map<number, AbortController>;
   getEarlyPreviewSent(): Set<number>;
-  getEarlyPreviewHeaders(): Map<number, NiiHeader>;
   getHostParsedHeaders(): Map<number, NiiHeader>;
   cancelVolumeLoad(id: number): void;
   tryFetchPreviewVolume(
@@ -65,6 +70,46 @@ const SINGLE_SHOT_GZIP_MAX_BYTES = 24 * 1024 * 1024;
 
 export class TransferEngine {
   constructor(private readonly host: TransferHost) {}
+
+  // A decompressor may emit tens of thousands of small chunks. Limit UI
+  // updates while keeping the viewer's stall watchdog alive during retries.
+  private readonly progress = new WeakMap<AbortSignal, { time: number; value: number }>();
+
+  private reportProgress(id: number, signal: AbortSignal, value: number, stage: string, immediate = false): void {
+    if (signal.aborted) return;
+    const previous = this.progress.get(signal);
+    const time = performance.now();
+    // An incomplete range can take longer than the viewer's 15 s stall
+    // threshold. Repeat a percentage only on real traffic and at most
+    // once every two seconds. Never keep a silent connection alive.
+    if (!immediate && previous && time - previous.time < (value <= previous.value ? 2000 : 60)) return;
+    value = Math.max(previous?.value ?? 0, Math.min(1, value));
+    this.progress.set(signal, { time, value });
+    self.postMessage({ id, type: 'progress', value, stage });
+  }
+
+  private readRange(
+    url: string,
+    start: number,
+    end: number,
+    idleMs: number,
+    signal: AbortSignal,
+    id: number,
+  ): Promise<Uint8Array> {
+    return fetchRangeBytesWithRetry(url, start, end, idleMs, signal, MAX_RETRIES, () =>
+      this.reportProgress(id, signal, 0.02, 'downloading (parallel)'),
+    );
+  }
+
+  private finishLoad(id: number, controller: AbortController): void {
+    // A superseded request must never clear a newer request's state.
+    const controllers = this.host.getVolumeControllers();
+    if (controllers.get(id) !== controller) return;
+    controllers.delete(id);
+    this.host.getEarlyPreviewSent().delete(id);
+    this.host.getHostParsedHeaders().delete(id);
+    controller.abort(); // Cancel a late background /preview-volume fetch.
+  }
 
   /**
    * Stage trace for the host's "NiftiSpy Performance" output channel. Sent
@@ -107,7 +152,7 @@ export class TransferEngine {
     // If direct fetch fails (CORS, no Range support), we fall back to proxy.
     const fetchUrl = directFetchUrl || url;
     try {
-      self.postMessage({ id, type: 'progress', value: 0.02, stage: 'downloading' });
+      this.reportProgress(id, signal, 0.02, 'downloading', true);
 
       // ── Low-res preview volume (Stage 1: .nii, Stage 2: .nii.gz) ──
       // The proxy exposes /preview-volume/{id}?factor=N which streams the
@@ -137,8 +182,7 @@ export class TransferEngine {
             });
           };
 
-      const hasNativeDecompress = typeof DecompressionStream !== 'undefined';
-      let rawData: Uint8Array;
+      let rawData: VolumeBytes;
 
       // ── Primary path: parallel download with early preview ──
       // This combines a small range probe (for link measurement + header +
@@ -159,7 +203,6 @@ export class TransferEngine {
           firePreview,
         );
         throwIfAborted(signal);
-        self.postMessage({ id, type: 'progress', value: 0.9, stage: 'processing' });
       } catch (err) {
         if (isAbortError(err)) throw err;
         this.log(id, `primary path failed (${asError(err).message}) — fallback 1`);
@@ -169,121 +212,46 @@ export class TransferEngine {
 
         // Fallback 1: streaming path (single GET, overlap download + decompress)
         try {
-          if (isGzip && hasNativeDecompress) {
-            rawData = await this.streamingGzipLoadWithEarlyPreview(retryUrl, id, signal);
-          } else if (isGzip) {
-            const compressedData = await this.downloadChunked(retryUrl, id, isGzip, signal);
-            self.postMessage({ id, type: 'progress', value: 0.35, stage: 'decompressing' });
-            throwIfAborted(signal);
-            rawData = await new Promise<Uint8Array>((resolve, reject) => {
-              gunzip(compressedData, (err, data) => {
-                if (err) reject(err);
-                else resolve(data);
-              });
-            });
-          } else {
-            rawData = await this.streamingNiiLoadWithEarlyPreview(retryUrl, id, signal);
-          }
-          throwIfAborted(signal);
-          self.postMessage({ id, type: 'progress', value: 0.85, stage: 'processing' });
+          rawData = await this.streamUrl(retryUrl, id, isGzip, signal);
         } catch (err2) {
           if (isAbortError(err2)) throw err2;
           this.log(id, `fallback 1 failed (${asError(err2).message}) — fallback 2`);
-          // Fallback 2: parallel chunked download + buffer decompress
-          const compressedData = await this.downloadChunked(retryUrl, id, isGzip, signal);
-          self.postMessage({ id, type: 'progress', value: 0.35, stage: 'decompressing' });
+          const bytes = await this.downloadChunked(retryUrl, id, isGzip, signal);
           throwIfAborted(signal);
-          if (isGzip) {
-            if (hasNativeDecompress) {
-              rawData = await nativeDecompressFromBuffer(compressedData, signal);
-            } else {
-              rawData = await new Promise<Uint8Array>((resolve, reject) => {
-                gunzip(compressedData, (err, data) => {
-                  if (err) reject(err);
-                  else resolve(data);
-                });
-              });
-            }
-          } else {
-            rawData = compressedData;
-          }
-          throwIfAborted(signal);
-          self.postMessage({ id, type: 'progress', value: 0.7, stage: 'parsing' });
+          rawData = isGzip
+            ? await this.readVolumeStream(chunkedInput(bytes), id, true, signal)
+            : volumeBytes(bytes, false, preParsedHeader);
         }
       }
-
-      // Pass pre-parsed header from early preview to avoid redundant parseNiiHeader call
-      const earlyPreviewHeaders = this.host.getEarlyPreviewHeaders();
-      const preParsed = preParsedHeader || earlyPreviewHeaders.get(id);
-      earlyPreviewHeaders.delete(id);
-      await this.processRawVolume(rawData, id, signal, isGzip, preParsed);
+      throwIfAborted(signal);
+      this.processRawVolume(rawData, id, signal);
     } finally {
-      volumeControllers.delete(id);
-      this.host.getEarlyPreviewHeaders().delete(id);
-      this.host.getHostParsedHeaders().delete(id);
+      this.finishLoad(id, controller);
     }
   }
 
   async handleLoadVolumeFromData(id: number, message: { rawData: ArrayBuffer; isGzip?: boolean }): Promise<void> {
-    const volumeControllers = this.host.getVolumeControllers();
     this.host.cancelVolumeLoad(id);
     const controller = new AbortController();
-    volumeControllers.set(id, controller);
+    this.host.getVolumeControllers().set(id, controller);
     const signal = controller.signal;
-
     try {
-      self.postMessage({ id, type: 'progress', value: 0.5, stage: 'parsing' });
+      this.reportProgress(id, signal, 0.02, 'parsing', true);
+      const bytes = new Uint8Array(message.rawData);
+      const volume = message.isGzip
+        ? await this.readVolumeStream(chunkedInput(bytes), id, true, signal)
+        : volumeBytes(bytes, false);
       throwIfAborted(signal);
-
-      let rawData: Uint8Array;
-      if (message.isGzip) {
-        const compressed = new Uint8Array(message.rawData);
-        if (typeof DecompressionStream !== 'undefined') {
-          const ds = new DecompressionStream('gzip');
-          const writer = makeByteWriter(ds.writable);
-          writer.write(compressed);
-          writer.close();
-          const reader = ds.readable.getReader();
-          const chunks: Uint8Array[] = [];
-          let totalSize = 0;
-          for (;;) {
-            throwIfAborted(signal);
-            const { done, value } = await reader.read();
-            if (done) break;
-            chunks.push(value);
-            totalSize += value.byteLength;
-          }
-          rawData = new Uint8Array(totalSize);
-          let offset = 0;
-          for (const chunk of chunks) {
-            rawData.set(chunk, offset);
-            offset += chunk.byteLength;
-          }
-        } else {
-          rawData = await new Promise<Uint8Array>((resolve, reject) => {
-            gunzip(compressed, (err, data) => {
-              if (err) reject(err);
-              else resolve(data);
-            });
-          });
-          throwIfAborted(signal);
-        }
-      } else {
-        rawData = new Uint8Array(message.rawData);
-      }
-
-      throwIfAborted(signal);
-
-      await this.processRawVolume(rawData, id, signal, !!message.isGzip);
+      this.processRawVolume(volume, id, signal);
     } finally {
-      volumeControllers.delete(id);
+      this.finishLoad(id, controller);
     }
   }
 
-  private async downloadChunked(url: string, id: number, isGzip: boolean, signal?: AbortSignal): Promise<Uint8Array> {
+  private async downloadChunked(url: string, id: number, isGzip: boolean, signal: AbortSignal): Promise<Uint8Array> {
     const headCache = this.host.getHeadCache();
-    const chunkSize = getPreferredChunkSize(url);
-    const MAX_CONCURRENT = getPreferredConcurrency(url);
+    const chunkSize = Math.min(getPreferredChunkSize(url), 8 * 1024 * 1024);
+    const MAX_CONCURRENT = Math.min(getPreferredConcurrency(url), 4);
     let totalSize = 0;
     let acceptRanges = false;
     const cached = headCache.get(url);
@@ -338,17 +306,10 @@ export class TransferEngine {
                 // Watchdog-protected range fetch: chunk-level TimeoutError is
                 // retried internally, so a frozen VPN fails fast per chunk
                 // instead of hanging one of the pool slots forever.
-                const chunkData = await fetchRangeBytesWithRetry(url, off, end, DEFAULT_IDLE_TIMEOUT_MS, signal);
+                const chunkData = await this.readRange(url, off, end, DEFAULT_IDLE_TIMEOUT_MS, signal, id);
                 result.set(chunkData, off);
                 received += chunkData.byteLength;
-                const progressBase = 0.02;
-                const progressRange = isGzip ? 0.3 : 0.7;
-                self.postMessage({
-                  id,
-                  type: 'progress',
-                  value: progressBase + (received / totalSize) * progressRange,
-                  stage: 'downloading',
-                });
+                this.reportProgress(id, signal, 0.02 + (received / totalSize) * (isGzip ? 0.3 : 0.7), 'downloading');
               } catch (err) {
                 poolError = asError(err);
               }
@@ -384,42 +345,27 @@ export class TransferEngine {
     // stalls mid-stream fails with TimeoutError instead of hanging forever.
     return readBodyWithWatchdog(resp, DEFAULT_IDLE_TIMEOUT_MS, signal, (received) => {
       if (contentLength > 0) {
-        self.postMessage({
-          id,
-          type: 'progress',
-          value: 0.02 + (received / contentLength) * (isGzip ? 0.3 : 0.7),
-          stage: 'downloading',
-        });
+        this.reportProgress(id, signal, 0.02 + (received / contentLength) * (isGzip ? 0.3 : 0.7), 'downloading');
       }
     });
   }
 
-  private async processRawVolume(
-    rawData: Uint8Array,
-    id: number,
-    signal: AbortSignal,
-    isGzip: boolean,
-    preParsedHeader?: NiiHeader,
-  ): Promise<void> {
-    const header =
-      preParsedHeader ||
-      parseNiiHeader(rawData.byteOffset ? rawData.slice(0, 544).buffer : (rawData.buffer as ArrayBuffer), isGzip);
+  private processRawVolume(volume: VolumeBytes, id: number, signal: AbortSignal): void {
+    const { header } = volume;
     const { nx, ny, nz, datatype } = header;
     const slope = header.scl_slope || 1,
       inter = header.scl_slope ? header.scl_inter || 0 : 0;
-    const nativeData = volumeView(rawData, header);
+    const nativeData = volumeView(volume.data, header, volume.offset);
     const needsConversion = slope !== 1 || inter !== 0;
-    self.postMessage({ id, type: 'progress', value: 0.7, stage: 'computing range' });
+    this.reportProgress(id, signal, 0.9, 'computing range', true);
     const { min, max } = sampleRange(nativeData, header);
-    if (signal.aborted) return;
+    throwIfAborted(signal);
 
     // Skip preview if already sent via early streaming decompress — avoid
     // wasting CPU computing 3 slices that will be discarded.
     const earlyPreviewSent = this.host.getEarlyPreviewSent();
     const skipPreview = earlyPreviewSent.has(id);
     if (skipPreview) earlyPreviewSent.delete(id);
-
-    self.postMessage({ id, type: 'progress', value: 0.75, stage: 'preview' });
 
     if (!skipPreview) {
       const axMid = Math.floor(nz / 2);
@@ -470,20 +416,9 @@ export class TransferEngine {
       );
     }
 
-    self.postMessage({ id, type: 'progress', value: 0.85, stage: 'transferring volume' });
-
-    // Always send native data — GPU shader handles slope/inter
-    const voxelData:
-      | Int8Array
-      | Uint8Array
-      | Int16Array
-      | Uint16Array
-      | Int32Array
-      | Uint32Array
-      | Float32Array
-      | Float64Array = nativeData;
-
-    self.postMessage({ id, type: 'progress', value: 1.0, stage: 'done' });
+    throwIfAborted(signal);
+    const voxelData = nativeData;
+    this.reportProgress(id, signal, 1, 'done', true);
 
     self.postMessage(
       {
@@ -501,96 +436,26 @@ export class TransferEngine {
     );
   }
 
-  /**
-   * Emit an early preview from a partially-decompressed buffer.
-   * Extracts the z=0 axial slice and posts it as a preview message.
-   * Returns true if preview was emitted, false if not enough data yet.
-   */
-  private tryEmitEarlyPreview(buf: Uint8Array, bufLen: number, id: number, isGzip: boolean): boolean {
-    const hostHeader = this.host.getHostParsedHeaders().get(id);
-    let header: NiiHeader | null;
-    if (hostHeader) {
-      // The host header carries the real voxOffset into this stream (0 for
-      // materialized containers, the .npy data offset for a streamed .npy).
-      const firstSliceBytes = hostHeader.voxOffset + hostHeader.nx * hostHeader.ny * hostHeader.bytesPerVoxel;
-      if (bufLen < firstSliceBytes) return false;
-      header = hostHeader;
-    } else {
-      if (bufLen < 544) return false;
-      header = parseNiiHeader(buf.buffer as ArrayBuffer, isGzip);
-    }
-    if (!header) return false;
-
-    const { nx, ny, voxOffset, bytesPerVoxel, scl_slope, scl_inter, littleEndian, datatype } = header;
-    const firstSliceNeeded = voxOffset + nx * ny * bytesPerVoxel;
-    if (bufLen < firstSliceNeeded) return false;
-
-    const slope = scl_slope || 1;
-    const inter = scl_inter || 0;
-    const le = littleEndian;
-    const needsConversion = slope !== 1 || inter !== 0;
-    const elemSize =
-      datatype === 64
-        ? 8
-        : datatype === 8 || datatype === 16 || datatype === 768
-          ? 4
-          : datatype === 4 || datatype === 512
-            ? 2
-            : 1;
-
-    const sliceStart = voxOffset;
+  private emitEarlyPreview(volume: VolumeBytes, id: number): void {
+    if (this.host.getEarlyPreviewSent().has(id)) return;
+    const { header, data, offset } = volume;
+    const { nx, ny } = header;
+    if (data.length - offset < nx * ny * header.bytesPerVoxel) return;
+    const slope = header.scl_slope || 1;
+    const inter = header.scl_slope ? header.scl_inter || 0 : 0;
+    const slice = volumeView(data, { ...header, nz: 1, nt: 1 }, offset);
     const axialSlice = new Float32Array(nx * ny);
-    const sliceView = new DataView(buf.buffer, buf.byteOffset + sliceStart, nx * ny * bytesPerVoxel);
-    const byteOff = buf.byteOffset + sliceStart;
-    const canUseTA = byteOff % elemSize === 0 && le;
-
-    if (canUseTA && datatype === 16 && !needsConversion) {
-      axialSlice.set(new Float32Array(buf.buffer, byteOff, nx * ny));
-    } else if (canUseTA && datatype === 16 && needsConversion) {
-      const src = new Float32Array(buf.buffer, byteOff, nx * ny);
-      for (let i = 0; i < nx * ny; i++) axialSlice[i] = src[i] * slope + inter;
-    } else {
-      for (let i = 0; i < nx * ny; i++) {
-        let val: number;
-        switch (datatype) {
-          case 2:
-            val = buf[buf.byteOffset + sliceStart + i];
-            break;
-          case 4:
-            val = sliceView.getInt16(i * 2, le);
-            break;
-          case 8:
-            val = sliceView.getInt32(i * 4, le);
-            break;
-          case 16:
-            val = sliceView.getFloat32(i * 4, le);
-            break;
-          case 64:
-            val = sliceView.getFloat64(i * 8, le);
-            break;
-          case 256:
-            val = (buf[buf.byteOffset + sliceStart + i] << 24) >> 24;
-            break;
-          case 512:
-            val = sliceView.getUint16(i * 2, le);
-            break;
-          case 768:
-            val = sliceView.getUint32(i * 4, le);
-            break;
-          default:
-            val = 0;
-        }
-        axialSlice[i] = val * slope + inter;
-      }
-    }
-
     let min = Infinity,
       max = -Infinity;
     for (let i = 0; i < axialSlice.length; i++) {
-      if (axialSlice[i] < min) min = axialSlice[i];
-      if (axialSlice[i] > max) max = axialSlice[i];
+      axialSlice[i] = slice[i] * slope + inter;
+      const value = axialSlice[i];
+      if (!Number.isFinite(value)) continue;
+      if (value < min) min = value;
+      if (value > max) max = value;
     }
-    if (min === max) max = min + 1;
+    if (!Number.isFinite(min)) min = 0;
+    if (max <= min) max = min + 1;
 
     const coMid = Math.floor(ny / 2);
     const saMid = Math.floor(nx / 2);
@@ -616,8 +481,6 @@ export class TransferEngine {
     );
 
     this.host.getEarlyPreviewSent().add(id);
-    this.host.getEarlyPreviewHeaders().set(id, header); // cache for processRawVolume
-    return true;
   }
 
   /**
@@ -640,9 +503,7 @@ export class TransferEngine {
     estimatedBps = 0,
     estimatedRttMs = 0,
     firePreview?: (measuredBps: number) => void,
-  ): Promise<Uint8Array> {
-    const hasNativeDecompress = typeof DecompressionStream !== 'undefined';
-
+  ): Promise<VolumeBytes> {
     // ── Step 1: Range probe to get total size + first data ──
     // Probe size is chosen by network quality: tiny on slow links for fast
     // preview, slightly larger on high-RTT links to cover bigger first slices.
@@ -676,12 +537,12 @@ export class TransferEngine {
             /* ignore */
           }
           probeResp = null;
-          await sleep(RETRY_DELAY_BASE);
+          await sleep(RETRY_DELAY_BASE, signal);
         }
       } catch (err) {
         if (isAbortError(err)) throw err;
         if (attempt === 1) throw err;
-        await sleep(RETRY_DELAY_BASE);
+        await sleep(RETRY_DELAY_BASE, signal);
       }
     }
     // TTFB of the probe ≈ one link round trip (used as the RTT estimate).
@@ -690,11 +551,8 @@ export class TransferEngine {
 
     // If server doesn't support ranges (returns 200), fall back to streaming
     if (probeResp.status === 200) {
-      // Server returned full file — read it directly
-      if (isGzip && hasNativeDecompress) {
-        return this.streamingGzipLoadFromResponse(probeResp, id, signal);
-      }
-      return this.streamingNiiLoadFromResponse(probeResp, id, signal);
+      if (!probeResp.body) throw new Error('No response body for streaming');
+      return this.readVolumeStream(probeResp.body, id, isGzip, signal);
     }
 
     if (probeResp.status !== 206) {
@@ -710,8 +568,7 @@ export class TransferEngine {
     if (!totalSize) {
       // No Content-Range — can't do parallel download, fall back
       probeResp.body?.cancel();
-      if (isGzip && hasNativeDecompress) return this.streamingGzipLoadWithEarlyPreview(url, id, signal);
-      return this.streamingNiiLoadWithEarlyPreview(url, id, signal);
+      return this.streamUrl(url, id, isGzip, signal);
     }
 
     // Check if this is a remote source to tune chunk size.
@@ -726,7 +583,7 @@ export class TransferEngine {
     // slices already received on slow links, even when the entire file fits
     // in this one response. Small gzip downloads continue with only the
     // missing range, through the same decompressor (no prefix re-download).
-    if (isGzip && hasNativeDecompress && totalSize <= SINGLE_SHOT_GZIP_MAX_BYTES) {
+    if (isGzip && totalSize <= SINGLE_SHOT_GZIP_MAX_BYTES) {
       const match = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(contentRange);
       if (!match || Number(match[1]) !== 0 || !probeResp.body) throw new Error('Invalid gzip probe range');
       return this.streamingGzipRanges(
@@ -744,8 +601,9 @@ export class TransferEngine {
     // The probe is the only ground truth for THIS link right now; stale
     // session defaults (10Mbps) would pick 6MB+ chunks on a VPN.
     const bodyStart = performance.now();
-    const probeBodyPromise = readBodyWithWatchdog(probeResp, DEFAULT_IDLE_TIMEOUT_MS, signal);
-    const probeData = await probeBodyPromise;
+    const probeData = await readBodyWithWatchdog(probeResp, DEFAULT_IDLE_TIMEOUT_MS, signal, () =>
+      this.reportProgress(id, signal, 0.02, 'downloading (probe)'),
+    );
     const bodyMs = Math.max(1, performance.now() - bodyStart);
     const measuredBps = Math.min((probeData.byteLength / bodyMs) * 1000 * 8, 1024 * 1024 * 1024);
     const measuredRttMs = Math.max(1, probeHeaderMs);
@@ -767,43 +625,26 @@ export class TransferEngine {
     );
     const idleMs = clampIdleTimeout(measuredRttMs || estimatedRttMs);
 
-    // If the entire file fits in the probe, just return it.
-    if (totalSize <= PROBE_SIZE) {
-      if (isGzip && hasNativeDecompress) {
-        return nativeDecompressFromBuffer(probeData, signal);
-      }
-      return probeData;
+    const match = /^bytes 0-(\d+)\/(\d+)$/.exec(contentRange);
+    if (!match || Number(match[1]) + 1 !== probeData.length || probeData.length > totalSize) {
+      throw new Error('Incomplete or invalid probe range');
+    }
+    if (totalSize === probeData.length) {
+      return volumeBytes(probeData, false, this.host.getHostParsedHeaders().get(id));
     }
 
-    const settledProbe = Promise.resolve(probeData);
+    // Limit in-flight bytes. A fast probe must not turn a large file into
+    // one simultaneous batch of requests competing with interactive slices.
+    const chunkSize = Math.min(CHUNK_SIZE, 8 * 1024 * 1024);
+    const concurrency = Math.min(MAX_CONCURRENT, Math.floor((32 * 1024 * 1024) / chunkSize));
 
     // ── Step 2: For gzip — streaming decompress with ordered chunk feeding ──
-    if (isGzip && hasNativeDecompress) {
-      return this.parallelGzipDownload(
-        url,
-        id,
-        signal,
-        totalSize,
-        settledProbe,
-        PROBE_SIZE,
-        CHUNK_SIZE,
-        MAX_CONCURRENT,
-        idleMs,
-      );
+    if (isGzip) {
+      return this.parallelGzipDownload(url, id, signal, totalSize, probeData, chunkSize, concurrency, idleMs);
     }
 
     // ── Step 3: For uncompressed — direct parallel download ──
-    return this.parallelNiiDownload(
-      url,
-      id,
-      signal,
-      totalSize,
-      settledProbe,
-      PROBE_SIZE,
-      CHUNK_SIZE,
-      MAX_CONCURRENT,
-      idleMs,
-    );
+    return this.parallelNiiDownload(url, id, signal, totalSize, probeData, chunkSize, concurrency, idleMs);
   }
 
   /**
@@ -816,22 +657,19 @@ export class TransferEngine {
     id: number,
     signal: AbortSignal,
     totalSize: number,
-    probeDataPromise: Promise<Uint8Array>,
-    probeSize: number,
+    probeData: Uint8Array,
     chunkSize: number,
     maxConcurrent: number,
     idleMs: number,
-  ): Promise<Uint8Array> {
-    const ds = new DecompressionStream('gzip');
-    const writer = makeByteWriter(ds.writable);
-    const reader = ds.readable.getReader() as ReadableStreamDefaultReader<Uint8Array>;
-
-    // Pre-allocate decompressed buffer — cap initial size to avoid OOM
-    const estimatedSize = Math.min(totalSize * 4, 512 * 1024 * 1024);
-    let result = new Uint8Array(Math.max(estimatedSize, 16 * 1024 * 1024));
-    let writeOffset = 0;
-    let previewSent = false;
-    let lastProgressTime = 0;
+  ): Promise<VolumeBytes> {
+    const ds = gzipDecoder();
+    const writer = ds.writable.getWriter();
+    const reader = ds.readable.getReader();
+    const volume = new VolumeStream(
+      true,
+      (data) => this.emitEarlyPreview(data, id),
+      this.host.getHostParsedHeaders().get(id),
+    );
     // Decompressor/write failures are fatal — refetching network bytes cannot
     // fix a broken stream, so resume rounds must not be attempted for them.
     // Declared BEFORE the reader loop so its failure handler can record the
@@ -846,40 +684,16 @@ export class TransferEngine {
         const { done, value } = await reader.read();
         if (done) break;
 
-        if (writeOffset + value.byteLength > result.length) {
-          let newCap = result.length;
-          while (newCap < writeOffset + value.byteLength) newCap *= 2;
-          const grown = new Uint8Array(newCap);
-          grown.set(result.subarray(0, writeOffset), 0);
-          result = grown;
-        }
-        result.set(value, writeOffset);
-        writeOffset += value.byteLength;
-
-        if (!previewSent) {
-          try {
-            previewSent = this.tryEmitEarlyPreview(result, writeOffset, id, true);
-          } catch {
-            // An unparseable header must not kill the decompression stream.
-          }
-          if (previewSent) {
-            self.postMessage({ id, type: 'progress', value: 0.5, stage: 'decompressing (parallel)' });
-          }
-        }
-
-        // Throttled progress updates (max 20fps)
-        const now = performance.now();
-        if (now - lastProgressTime > 50) {
-          lastProgressTime = now;
-          const pct = Math.min(0.95, 0.1 + (writeOffset / (totalSize * 4)) * 0.8);
-          self.postMessage({ id, type: 'progress', value: pct, stage: 'decompressing (parallel)' });
-        }
+        throwIfAborted(signal);
+        volume.push(value);
+        this.reportProgress(id, signal, 0.02 + volume.fraction * 0.85, 'decompressing (parallel)');
       }
     })().catch((err) => {
       // The stream is dead. Keep the FIRST failure (it is the root cause) and
       // abort the writable side so pending/future writes reject instead of
       // waiting forever for a stream that will never drain again.
       fatalStreamError = fatalStreamError || asError(err);
+      void reader.cancel(fatalStreamError).catch(() => {});
       try {
         writer.abort(fatalStreamError).catch(() => {});
       } catch {
@@ -887,7 +701,7 @@ export class TransferEngine {
       }
     });
 
-    const remainingStart = probeSize;
+    const remainingStart = probeData.byteLength;
     const numChunks = Math.ceil((totalSize - remainingStart) / chunkSize);
 
     // Ordered chunk buffer with back-pressure — limit pending size
@@ -896,38 +710,20 @@ export class TransferEngine {
     let nextFeedIdx = 0;
     let downloadError: Error | null = null;
 
-    // Batch feed: merge consecutive pending chunks into a single writer.write()
-    // to reduce await overhead and improve throughput.
+    // Serialize writes in file order. Each input buffer is already
+    // contiguous. Joining a batch here would duplicate all pending bytes.
     let feedingChain = Promise.resolve();
     const feedIfReady = (): Promise<void> => {
       feedingChain = feedingChain.then(async () => {
-        const batch: Uint8Array[] = [];
         while (pending.has(nextFeedIdx) && !fatalStreamError) {
-          batch.push(pending.get(nextFeedIdx)!);
-          pending.delete(nextFeedIdx);
-          nextFeedIdx++;
-        }
-        if (batch.length === 0) return;
-        // Merge batch into one write to reduce await overhead
-        const writeBatch = async (data: Uint8Array) => {
+          const data = pending.get(nextFeedIdx)!;
+          pending.delete(nextFeedIdx++);
           try {
+            throwIfAborted(signal);
             await writer.write(data);
           } catch (err) {
-            fatalStreamError = asError(err);
+            fatalStreamError ??= asError(err);
           }
-        };
-        if (batch.length === 1) {
-          await writeBatch(batch[0]);
-        } else {
-          let totalLen = 0;
-          for (const c of batch) totalLen += c.byteLength;
-          const merged = new Uint8Array(totalLen);
-          let off = 0;
-          for (const c of batch) {
-            merged.set(c, off);
-            off += c.byteLength;
-          }
-          await writeBatch(merged);
         }
       });
       return feedingChain;
@@ -935,7 +731,6 @@ export class TransferEngine {
 
     // Chunks completed across ALL rounds (survives round boundaries → resume).
     const fetchedIdx = new Set<number>();
-    let received = remainingStart;
     let successCount = 0;
     let failureCount = 0;
     let effectiveMaxConcurrent = maxConcurrent;
@@ -966,36 +761,24 @@ export class TransferEngine {
         };
         const tryLaunch = (): void => {
           while (running < effectiveMaxConcurrent && launched < numChunks && !fatalStreamError) {
+            // Leave the next index untouched when the window is full.
+            // When the first missing chunk lands, the window moves with it.
+            if (launched >= nextFeedIdx + MAX_PENDING && launched > firstGapIdx) break;
             const idx = launched++;
             if (fetchedIdx.has(idx)) continue;
             const start = remainingStart + idx * chunkSize;
             const end = Math.min(start + chunkSize - 1, totalSize - 1);
-            // Back-pressure bounds out-of-order buffering, but never blocks a
-            // GAP chunk (idx <= first gap): gap chunks unblock the ordered feed
-            // the moment they land, so they cannot inflate `pending`.
-            if (pending.size >= MAX_PENDING && idx > firstGapIdx) break;
             running++;
 
             (async () => {
               const chunkStartTime = performance.now();
               try {
                 throwIfAborted(signal);
-                const data = await fetchRangeBytesWithRetry(url, start, end, idleMs, signal);
+                const data = await this.readRange(url, start, end, idleMs, signal, id);
                 fetchedIdx.add(idx);
                 successCount++;
-                received += data.byteLength;
+                throwIfAborted(signal);
                 this.reportBandwidthSample(id, data.byteLength, Math.max(1, performance.now() - chunkStartTime));
-                // Throttled progress
-                const now = performance.now();
-                if (now - lastProgressTime > 50) {
-                  lastProgressTime = now;
-                  self.postMessage({
-                    id,
-                    type: 'progress',
-                    value: 0.02 + (received / totalSize) * 0.5,
-                    stage: 'downloading (parallel)',
-                  });
-                }
                 pending.set(idx, data);
                 await feedIfReady();
               } catch (err) {
@@ -1031,9 +814,7 @@ export class TransferEngine {
       });
 
     try {
-      // Await probe body and feed it to the decompressor.  Chunks that finished
-      // before the probe are buffered in `pending` and will be fed right after.
-      const probeData = await probeDataPromise;
+      throwIfAborted(signal);
       await writer.write(probeData);
       for (let round = 0; ; round++) {
         // Lowest missing index = the head of the ordered feed gap. Chunks at
@@ -1063,7 +844,7 @@ export class TransferEngine {
           // Zero progress in a full round: the link is effectively dead.
           throw lastErr || new Error('Download stalled: no progress');
         }
-        await sleep(RETRY_DELAY_BASE * 2);
+        await sleep(RETRY_DELAY_BASE * 2, signal);
       }
       await writer.close();
       await decompressPromise;
@@ -1073,23 +854,16 @@ export class TransferEngine {
     } catch (err) {
       downloadError = downloadError || (err as Error);
     } finally {
-      // Ensure stream resources are cleaned up on error/abort
-      try {
-        writer.abort();
-      } catch {
-        /* stream cleanup is best effort */
-      }
-      try {
-        reader.releaseLock();
-      } catch {
-        /* stream cleanup is best effort */
+      if (downloadError) {
+        fatalStreamError ??= downloadError;
+        void reader.cancel(downloadError).catch(() => {});
+        void writer.abort(downloadError).catch(() => {});
       }
     }
 
+    throwIfAborted(signal);
     if (downloadError) throw downloadError;
-
-    self.postMessage({ id, type: 'progress', value: 0.9, stage: 'processing' });
-    return result.subarray(0, writeOffset);
+    return volume.finish();
   }
 
   /**
@@ -1101,22 +875,22 @@ export class TransferEngine {
     id: number,
     signal: AbortSignal,
     totalSize: number,
-    probeDataPromise: Promise<Uint8Array>,
-    probeSize: number,
+    probeData: Uint8Array,
     chunkSize: number,
     maxConcurrent: number,
     idleMs: number,
-  ): Promise<Uint8Array> {
-    // Pre-allocate exact buffer — no growth needed for uncompressed
-    const result = new Uint8Array(totalSize);
+  ): Promise<VolumeBytes> {
+    const probe = volumeBytes(probeData, false, this.host.getHostParsedHeaders().get(id));
+    const volume = allocateVolume(probe.header, totalSize);
+    writeVoxelRange(volume, probeData, 0);
+    this.emitEarlyPreview(probe, id);
 
-    // Start the download pool immediately; chunks that arrive before the probe
-    // body simply write to their final offsets.
-    const remainingStart = probeSize;
+    const remainingStart = probeData.byteLength;
     const numChunks = Math.ceil((totalSize - remainingStart) / chunkSize);
 
     let running = 0;
     let nextIdx = 0;
+    let received = remainingStart;
     let poolError: Error | null = null;
     let successCount = 0;
     let failureCount = 0;
@@ -1136,17 +910,12 @@ export class TransferEngine {
               throwIfAborted(signal);
               // Watchdog-protected range fetch (headers + body): a frozen VPN
               // must fail fast so the pool can retry/resume instead of hanging.
-              const data = await fetchRangeBytesWithRetry(url, start, end, idleMs, signal);
+              const data = await this.readRange(url, start, end, idleMs, signal, id);
               successCount++;
-              result.set(data, start);
+              writeVoxelRange(volume, data, start);
               this.reportBandwidthSample(id, data.byteLength, Math.max(1, performance.now() - chunkStartTime));
-              const received = start + data.byteLength;
-              self.postMessage({
-                id,
-                type: 'progress',
-                value: 0.02 + (received / totalSize) * 0.85,
-                stage: 'downloading (parallel)',
-              });
+              received += data.byteLength;
+              this.reportProgress(id, signal, 0.02 + (received / totalSize) * 0.85, 'downloading (parallel)');
             } catch (err) {
               if (isAbortError(err)) {
                 poolError = asError(err);
@@ -1173,17 +942,9 @@ export class TransferEngine {
       tryLaunch();
     });
 
-    const probeData = await probeDataPromise;
-    result.set(probeData, 0);
-    // Emit early preview from probe data
-    this.tryEmitEarlyPreview(result, probeData.byteLength, id, false);
-    self.postMessage({ id, type: 'progress', value: 0.1, stage: 'downloading (parallel)' });
-
     await downloadPoolPromise;
     if (poolError) throw poolError;
-
-    self.postMessage({ id, type: 'progress', value: 0.9, stage: 'processing' });
-    return result;
+    return volume;
   }
 
   /** Feed the probe and remaining bytes into one backpressured gzip stream. */
@@ -1195,7 +956,7 @@ export class TransferEngine {
     id: number,
     signal: AbortSignal,
     idleMs: number,
-  ): Promise<Uint8Array> {
+  ): Promise<VolumeBytes> {
     let reader = probe.body!.getReader();
     let received = 0,
       rangeEnd = probeEnd;
@@ -1245,503 +1006,54 @@ export class TransferEngine {
     });
     this.log(id, `gz streaming ${totalSize}B (probe ${probeEnd}B, incremental preview)`);
     try {
-      return await this.streamingGzipLoadFromResponse(new Response(body), id, signal);
+      return await this.readVolumeStream(body, id, true, signal);
     } finally {
       signal.removeEventListener('abort', abort);
     }
   }
 
-  /**
-   * Stream-decompress a gzip Response from a full (non-range) response.
-   * Used when the server doesn't support range requests.
-   */
-  private async streamingGzipLoadFromResponse(resp: Response, id: number, signal: AbortSignal): Promise<Uint8Array> {
-    const ds = new DecompressionStream('gzip');
-    const decompressedStream = resp.body!.pipeThrough(ds, { signal });
-    const reader = decompressedStream.getReader() as ReadableStreamDefaultReader<Uint8Array>;
-
-    let result = new Uint8Array(16 * 1024 * 1024);
-    let writeOffset = 0;
-    let previewSent = false;
-
-    for (;;) {
-      throwIfAborted(signal);
-      // Watchdog: network-fed decompressed stream — a stalled tunnel must
-      // surface as TimeoutError instead of an eternal pending read().
-      const { done, value } = await readStreamChunkWithWatchdog(reader, DEFAULT_IDLE_TIMEOUT_MS);
-      if (done) break;
-
-      if (writeOffset + value.byteLength > result.length) {
-        let newCap = result.length;
-        while (newCap < writeOffset + value.byteLength) newCap *= 2;
-        const grown = new Uint8Array(newCap);
-        grown.set(result.subarray(0, writeOffset), 0);
-        result = grown;
-      }
-      result.set(value, writeOffset);
-      writeOffset += value.byteLength;
-
-      if (!previewSent) {
-        previewSent = this.tryEmitEarlyPreview(result, writeOffset, id, true);
-      }
-
-      self.postMessage({
-        id,
-        type: 'progress',
-        value: 0.1 + (writeOffset / result.length) * 0.8,
-        stage: 'decompressing (stream)',
-      });
-    }
-
-    return result.subarray(0, writeOffset);
-  }
-
-  /**
-   * Stream-load an uncompressed NIfTI from a full (non-range) Response.
-   */
-  private async streamingNiiLoadFromResponse(resp: Response, id: number, signal: AbortSignal): Promise<Uint8Array> {
-    const contentLength = Number(resp.headers.get('Content-Length') || 0);
-    const reader = resp.body!.getReader();
-
-    let result: Uint8Array | null =
-      contentLength > 0 ? new Uint8Array(contentLength) : new Uint8Array(16 * 1024 * 1024);
-    const chunks: Uint8Array[] = [];
-    let writeOffset = 0;
-    let totalSize = 0;
-    let previewSent = false;
-
-    for (;;) {
-      throwIfAborted(signal);
-      // Watchdog: raw network stream — a stalled tunnel must surface as
-      // TimeoutError instead of an eternal pending read().
-      const { done, value } = await readStreamChunkWithWatchdog(reader, DEFAULT_IDLE_TIMEOUT_MS);
-      if (done) break;
-
-      if (result) {
-        if (writeOffset + value.byteLength <= result.length) {
-          result.set(value, writeOffset);
-        } else {
-          chunks.push(result.subarray(0, writeOffset));
-          chunks.push(value);
-          result = null;
-        }
-      } else {
-        chunks.push(value);
-      }
-      writeOffset += value.byteLength;
-      totalSize += value.byteLength;
-
-      if (!previewSent) {
-        const buf = result
-          ? result.subarray(0, writeOffset)
-          : (() => {
-              const tmp = new Uint8Array(writeOffset);
-              let off = 0;
-              for (const c of chunks) {
-                tmp.set(c, off);
-                off += c.byteLength;
-              }
-              return tmp;
-            })();
-        previewSent = this.tryEmitEarlyPreview(buf, writeOffset, id, false);
-      }
-
-      if (contentLength > 0) {
-        self.postMessage({
-          id,
-          type: 'progress',
-          value: 0.02 + (writeOffset / contentLength) * 0.85,
-          stage: 'downloading (stream)',
-        });
-      }
-    }
-
-    if (result) return result.subarray(0, writeOffset);
-
-    const final = new Uint8Array(totalSize);
-    let offset = 0;
-    for (const chunk of chunks) {
-      final.set(chunk, offset);
-      offset += chunk.byteLength;
-    }
-    return final;
-  }
-
-  /**
-   * Streaming gzip loader: fetches the URL with a single GET, pipes the
-   * response body through DecompressionStream, and emits an early preview
-   * as soon as the header + first axial slice are available. The rest of
-   * the volume is collected into a pre-allocated buffer.
-   *
-   * This overlaps network I/O with decompression and cuts time-to-preview
-   * to the time needed for ~1-2% of the compressed data.
-   */
-  private async streamingGzipLoadWithEarlyPreview(url: string, id: number, signal: AbortSignal): Promise<Uint8Array> {
+  private async streamUrl(url: string, id: number, isGzip: boolean, signal: AbortSignal): Promise<VolumeBytes> {
     const resp = await fetchWithRetry(url, undefined, MAX_RETRIES, signal);
     if (!resp.ok) throw new Error(`Fetch failed: ${resp.status}`);
     if (!resp.body) throw new Error('No response body for streaming');
-
-    const ds = new DecompressionStream('gzip');
-    const decompressedStream = resp.body.pipeThrough(ds);
-    const reader = decompressedStream.getReader() as ReadableStreamDefaultReader<Uint8Array>;
-
-    // Pre-allocate a growable buffer — avoids O(n) chunk concatenation
-    const INITIAL_CAP = 16 * 1024 * 1024; // 16MB initial
-    let result = new Uint8Array(INITIAL_CAP);
-    let writeOffset = 0;
-
-    // Parse preview directly from result buffer — no separate previewBuf needed
-    let previewSent = false;
-    let header: NiiHeader | null = null;
-    let firstSliceNeeded = Infinity;
-
-    const contentLength = Number(resp.headers.get('Content-Length') || 0);
-
-    for (;;) {
-      throwIfAborted(signal);
-      // Watchdog: network-fed decompressed stream — a stalled tunnel must
-      // surface as TimeoutError instead of an eternal pending read().
-      const { done, value } = await readStreamChunkWithWatchdog(reader, DEFAULT_IDLE_TIMEOUT_MS);
-      if (done) break;
-
-      const chunk = value!;
-
-      // Grow result buffer if needed (geometric growth, like std::vector)
-      if (writeOffset + chunk.byteLength > result.length) {
-        let newCap = result.length;
-        while (newCap < writeOffset + chunk.byteLength) newCap *= 2;
-        const grown = new Uint8Array(newCap);
-        grown.set(result.subarray(0, writeOffset), 0);
-        result = grown;
-      }
-      result.set(chunk, writeOffset);
-      writeOffset += chunk.byteLength;
-
-      // ── Early preview: parse directly from result buffer ──
-      // No separate previewBuf needed — result[0..writeOffset] is contiguous
-      if (!previewSent && writeOffset >= 544) {
-        try {
-          const buf = result.subarray(0, writeOffset);
-          header = parseNiiHeader(buf.buffer as ArrayBuffer, true);
-          if (header) {
-            const { nx, ny, voxOffset, bytesPerVoxel, scl_slope, scl_inter, littleEndian, datatype } = header;
-            firstSliceNeeded = voxOffset + nx * ny * bytesPerVoxel;
-
-            if (writeOffset >= firstSliceNeeded) {
-              const slope = scl_slope || 1;
-              const inter = scl_inter || 0;
-              const le = littleEndian;
-              const needsConversion = slope !== 1 || inter !== 0;
-              const elemSize =
-                datatype === 64
-                  ? 8
-                  : datatype === 8 || datatype === 16 || datatype === 768
-                    ? 4
-                    : datatype === 4 || datatype === 512
-                      ? 2
-                      : 1;
-
-              const sliceStart = voxOffset;
-              const axialSlice = new Float32Array(nx * ny);
-              const sliceView = new DataView(buf.buffer, buf.byteOffset + sliceStart, nx * ny * bytesPerVoxel);
-              const byteOff = buf.byteOffset + sliceStart;
-              const canUseTA = byteOff % elemSize === 0 && le;
-
-              if (canUseTA && datatype === 16 && !needsConversion) {
-                axialSlice.set(new Float32Array(buf.buffer, byteOff, nx * ny));
-              } else if (canUseTA && datatype === 16 && needsConversion) {
-                const src = new Float32Array(buf.buffer, byteOff, nx * ny);
-                for (let i = 0; i < nx * ny; i++) axialSlice[i] = src[i] * slope + inter;
-              } else {
-                for (let i = 0; i < nx * ny; i++) {
-                  let val: number;
-                  switch (datatype) {
-                    case 2:
-                      val = buf[buf.byteOffset + sliceStart + i];
-                      break;
-                    case 4:
-                      val = sliceView.getInt16(i * 2, le);
-                      break;
-                    case 8:
-                      val = sliceView.getInt32(i * 4, le);
-                      break;
-                    case 16:
-                      val = sliceView.getFloat32(i * 4, le);
-                      break;
-                    case 64:
-                      val = sliceView.getFloat64(i * 8, le);
-                      break;
-                    case 256:
-                      val = (buf[buf.byteOffset + sliceStart + i] << 24) >> 24;
-                      break;
-                    case 512:
-                      val = sliceView.getUint16(i * 2, le);
-                      break;
-                    case 768:
-                      val = sliceView.getUint32(i * 4, le);
-                      break;
-                    default:
-                      val = 0;
-                  }
-                  axialSlice[i] = val * slope + inter;
-                }
-              }
-
-              let min = Infinity,
-                max = -Infinity;
-              for (let i = 0; i < axialSlice.length; i++) {
-                if (axialSlice[i] < min) min = axialSlice[i];
-                if (axialSlice[i] > max) max = axialSlice[i];
-              }
-              if (min === max) max = min + 1;
-
-              const coMid = Math.floor(ny / 2);
-              const saMid = Math.floor(nx / 2);
-
-              self.postMessage(
-                {
-                  id,
-                  type: 'preview',
-                  partialPreview: true,
-                  header,
-                  slices: {
-                    axial: axialSlice,
-                    coronal: new Float32Array(0),
-                    sagittal: new Float32Array(0),
-                  },
-                  globalMin: min,
-                  globalMax: max,
-                  sliceIdx: { axial: 0, coronal: coMid, sagittal: saMid },
-                  slope,
-                  inter,
-                },
-                [axialSlice.buffer],
-              );
-
-              previewSent = true;
-              this.host.getEarlyPreviewSent().add(id);
-              self.postMessage({ id, type: 'progress', value: 0.5, stage: 'decompressing (stream)' });
-            }
-          }
-        } catch {
-          // Header not parseable yet — continue streaming
-        }
-      }
-
-      // Progress updates
-      if (!previewSent) {
-        self.postMessage({
-          id,
-          type: 'progress',
-          value: 0.1 + (writeOffset / (contentLength * 4 || writeOffset * 2)) * 0.2,
-          stage: 'downloading (stream)',
-        });
-      } else {
-        self.postMessage({
-          id,
-          type: 'progress',
-          value: 0.5 + (writeOffset / (contentLength * 4 || writeOffset * 2)) * 0.3,
-          stage: 'decompressing (stream)',
-        });
-      }
-    }
-
-    return result.subarray(0, writeOffset);
+    return this.readVolumeStream(resp.body, id, isGzip, signal);
   }
 
-  /**
-   * Streaming uncompressed .nii loader: fetches the URL with a single GET,
-   * emits an early preview as soon as the header + first axial slice are
-   * available, and collects the rest into a pre-allocated buffer.
-   */
-  private async streamingNiiLoadWithEarlyPreview(url: string, id: number, signal: AbortSignal): Promise<Uint8Array> {
-    const resp = await fetchWithRetry(url, undefined, MAX_RETRIES, signal);
-    if (!resp.ok) throw new Error(`Fetch failed: ${resp.status}`);
-    if (!resp.body) throw new Error('No response body for streaming');
-
-    const reader = resp.body.getReader();
-    const contentLength = Number(resp.headers.get('Content-Length') || 0);
-
-    // Pre-allocate if Content-Length is known
-    let result: Uint8Array | null = contentLength > 0 ? new Uint8Array(contentLength) : null;
-    const chunks: Uint8Array[] = [];
-    let writeOffset = 0;
-    let totalSize = 0;
-
-    // Parse preview directly from result buffer — no separate previewBuf
-    let previewSent = false;
-
-    for (;;) {
+  /** Same bounded output for non-range GETs, resumed probes and in-memory gzip. */
+  private async readVolumeStream(
+    body: ReadableStream<Uint8Array>,
+    id: number,
+    isGzip: boolean,
+    signal: AbortSignal,
+  ): Promise<VolumeBytes> {
+    const volume = new VolumeStream(
+      isGzip,
+      (data) => this.emitEarlyPreview(data, id),
+      this.host.getHostParsedHeaders().get(id),
+    );
+    const reader = (isGzip ? body.pipeThrough(gzipDecoder(), { signal }) : body).getReader();
+    const stage = isGzip ? 'decompressing (stream)' : 'downloading (stream)';
+    const abort = () => {
+      void reader.cancel(signal.reason).catch(() => {});
+    };
+    signal.addEventListener('abort', abort, { once: true });
+    try {
+      for (;;) {
+        throwIfAborted(signal);
+        const { done, value } = await readStreamChunkWithWatchdog(reader, DEFAULT_IDLE_TIMEOUT_MS);
+        throwIfAborted(signal);
+        if (done) return volume.finish();
+        volume.push(value);
+        this.reportProgress(id, signal, 0.02 + volume.fraction * 0.85, stage);
+      }
+    } catch (err) {
+      void reader.cancel(err).catch(() => {});
       throwIfAborted(signal);
-      // Watchdog: raw network stream — a stalled tunnel must surface as
-      // TimeoutError instead of an eternal pending read().
-      const { done, value } = await readStreamChunkWithWatchdog(reader, DEFAULT_IDLE_TIMEOUT_MS);
-      if (done) break;
-
-      const chunk = value!;
-
-      if (result) {
-        if (writeOffset + chunk.byteLength <= result.length) {
-          result.set(chunk, writeOffset);
-        } else {
-          // Overflow — fall back to chunk collection
-          chunks.push(result.subarray(0, writeOffset));
-          chunks.push(chunk);
-          result = null;
-        }
-      } else {
-        chunks.push(chunk);
-      }
-      writeOffset += chunk.byteLength;
-      totalSize += chunk.byteLength;
-
-      // Early preview — parse directly from result buffer
-      if (!previewSent && writeOffset >= 544) {
-        try {
-          const buf = result
-            ? result.subarray(0, writeOffset)
-            : (() => {
-                // Assemble from chunks for preview parsing
-                const tmp = new Uint8Array(writeOffset);
-                let off = 0;
-                for (const c of chunks) {
-                  tmp.set(c, off);
-                  off += c.byteLength;
-                }
-                return tmp;
-              })();
-          const header = parseNiiHeader(buf.buffer as ArrayBuffer, false);
-          if (header) {
-            const { nx, ny, voxOffset, bytesPerVoxel, scl_slope, scl_inter, littleEndian, datatype } = header;
-            const firstSliceNeeded = voxOffset + nx * ny * bytesPerVoxel;
-
-            if (writeOffset >= firstSliceNeeded) {
-              const slope = scl_slope || 1;
-              const inter = scl_inter || 0;
-              const le = littleEndian;
-              const needsConversion = slope !== 1 || inter !== 0;
-              const elemSize =
-                datatype === 64
-                  ? 8
-                  : datatype === 8 || datatype === 16 || datatype === 768
-                    ? 4
-                    : datatype === 4 || datatype === 512
-                      ? 2
-                      : 1;
-
-              const sliceStart = voxOffset;
-              const axialSlice = new Float32Array(nx * ny);
-              const sliceView = new DataView(buf.buffer, buf.byteOffset + sliceStart, nx * ny * bytesPerVoxel);
-              const byteOff = buf.byteOffset + sliceStart;
-              const canUseTA = byteOff % elemSize === 0 && le;
-
-              if (canUseTA && datatype === 16 && !needsConversion) {
-                axialSlice.set(new Float32Array(buf.buffer, byteOff, nx * ny));
-              } else if (canUseTA && datatype === 16 && needsConversion) {
-                const src = new Float32Array(buf.buffer, byteOff, nx * ny);
-                for (let i = 0; i < nx * ny; i++) axialSlice[i] = src[i] * slope + inter;
-              } else {
-                for (let i = 0; i < nx * ny; i++) {
-                  let val: number;
-                  switch (datatype) {
-                    case 2:
-                      val = buf[buf.byteOffset + sliceStart + i];
-                      break;
-                    case 4:
-                      val = sliceView.getInt16(i * 2, le);
-                      break;
-                    case 8:
-                      val = sliceView.getInt32(i * 4, le);
-                      break;
-                    case 16:
-                      val = sliceView.getFloat32(i * 4, le);
-                      break;
-                    case 64:
-                      val = sliceView.getFloat64(i * 8, le);
-                      break;
-                    case 256:
-                      val = (buf[buf.byteOffset + sliceStart + i] << 24) >> 24;
-                      break;
-                    case 512:
-                      val = sliceView.getUint16(i * 2, le);
-                      break;
-                    case 768:
-                      val = sliceView.getUint32(i * 4, le);
-                      break;
-                    default:
-                      val = 0;
-                  }
-                  axialSlice[i] = val * slope + inter;
-                }
-              }
-
-              let min = Infinity,
-                max = -Infinity;
-              for (let i = 0; i < axialSlice.length; i++) {
-                if (axialSlice[i] < min) min = axialSlice[i];
-                if (axialSlice[i] > max) max = axialSlice[i];
-              }
-              if (min === max) max = min + 1;
-
-              const coMid = Math.floor(ny / 2);
-              const saMid = Math.floor(nx / 2);
-
-              self.postMessage(
-                {
-                  id,
-                  type: 'preview',
-                  partialPreview: true,
-                  header,
-                  slices: {
-                    axial: axialSlice,
-                    coronal: new Float32Array(0),
-                    sagittal: new Float32Array(0),
-                  },
-                  globalMin: min,
-                  globalMax: max,
-                  sliceIdx: { axial: 0, coronal: coMid, sagittal: saMid },
-                  slope,
-                  inter,
-                },
-                [axialSlice.buffer],
-              );
-
-              previewSent = true;
-              this.host.getEarlyPreviewSent().add(id);
-              self.postMessage({ id, type: 'progress', value: 0.5, stage: 'downloading (stream)' });
-            }
-          }
-        } catch {
-          // Header not parseable yet
-        }
-      }
-
-      // Progress
-      if (contentLength > 0) {
-        const pct = writeOffset / contentLength;
-        if (!previewSent) {
-          self.postMessage({ id, type: 'progress', value: 0.02 + pct * 0.5, stage: 'downloading (stream)' });
-        } else {
-          self.postMessage({ id, type: 'progress', value: 0.5 + pct * 0.35, stage: 'downloading (stream)' });
-        }
-      }
+      throw err;
+    } finally {
+      signal.removeEventListener('abort', abort);
+      reader.releaseLock();
     }
-
-    // Assemble final result
-    if (result) {
-      if (writeOffset !== contentLength && contentLength > 0) {
-        return result.subarray(0, writeOffset);
-      }
-      return result;
-    }
-
-    const final = new Uint8Array(totalSize);
-    let offset = 0;
-    for (const chunk of chunks) {
-      final.set(chunk, offset);
-      offset += chunk.byteLength;
-    }
-    return final;
   }
 
   // Report a bandwidth sample to the main thread so the shared estimator stays

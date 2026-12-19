@@ -2,7 +2,7 @@
   "name": "niftispy",
   "displayName": "NiftiSpy",
   "description": "High-performance NIfTI medical image viewer with streaming, Range requests, and WebWorker parsing",
-  "version": "3.2.0",
+  "version": "3.3.0",
   "publisher": "MaiwulanjiangMaiming",
   "repository": {
     "type": "git",
@@ -297,7 +297,7 @@
             "debounced",
             "eager"
           ],
-          "description": "When to load the full volume. adaptive: small and local files load immediately; medium files on a fast link debounce a background download; large files and slow links stay on slices until MIP or registration needs voxels."
+          "description": "Adaptive mode can load remote NIfTI gzip in the background up to 192 MiB compressed and 512 MiB expanded, subject to link and memory limits. Manual mode waits for a full-volume request."
         },
         "niftispy.nativeAcceleration": {
           "type": "string",
@@ -350,6 +350,7 @@
     "lint": "eslint \"src/**/*.ts\" \"webview/**/*.ts\"",
     "format": "prettier --write 'src/**/*.ts' 'webview/**/*.ts'",
     "format:check": "prettier --check 'src/**/*.ts' 'webview/**/*.ts'",
+    "bench:planes": "node benchmarks/orthogonal-slices.js",
     "bench:host": "node benchmarks/remote-gzip-profile.js",
     "bench:slice": "node benchmarks/remote-slice-transport.js"
   },

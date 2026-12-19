@@ -1,3 +1,4 @@
+import type { NavigationVolume } from './navigation';
 import type { NiiHeader } from '../../src/nifti/headerParser';
 
 export type TypedArray =
@@ -23,6 +24,7 @@ export interface VolumeImage {
   loadId?: string;
   sourceVersion?: string;
   route?: { entryId: string; hostOnly: boolean; token: string; gzip: boolean; fileSize: number; identity: string };
+  navigation?: NavigationVolume;
   previewIndex?: Record<Axis, number>;
   time?: number;
   header: NiiHeader | null;

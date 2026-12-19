@@ -441,9 +441,8 @@ export class LocalVolumeLoader {
   }
 
   /**
-   * Remote-SSH fast path: serve the file over the localhost HTTP proxy and
-   * port-forward it via vscode.env.asExternalUri, then let the webview
-   * Worker fetch the forwarded URL directly.
+   * Remote-SSH fast path. Single-file NIfTI uses host messages for both previews
+   * and optional full loads. Other formats may use a forwarded proxy URL.
    *
    * Gzip files always show a host preview before any full-volume transfer;
    * their compressed byte count is not a reliable measure of image size.
@@ -482,9 +481,40 @@ export class LocalVolumeLoader {
         loadId,
       );
       entryId = proxyUrl.split('/').pop()!;
-      const external = await forwardProxyUrl(proxyUrl, entryId, signal);
-      if (signal.aborted) return true;
       const isGzip = /\.nii\.gz$/i.test(fsPath);
+      if (isGzip) {
+        const statusItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
+        statusItem.text = '$(sync~spin) Preparing remote volume...';
+        statusItem.show();
+        this.gzipIndexStatusItems.set(loadId, statusItem);
+        this.proxy.startGzipIndex(entryId, (pct: number) => {
+          statusItem.text = `$(sync~spin) Preparing remote volume... ${pct}%`;
+        });
+        const finish = () => {
+          signal.removeEventListener('abort', finish);
+          if (!this.gzipIndexStatusItems.delete(loadId)) return;
+          statusItem.dispose();
+        };
+        signal.addEventListener('abort', finish, { once: true });
+        void proxy.whenGzipIndexReady(entryId).then(() => {
+          finish();
+          if (!signal.aborted && proxy.getEntry?.(entryId)?.gzipScan?.failed) {
+            void webview.postMessage({
+              type: 'loadError',
+              loadId,
+              message: 'Cannot verify the complete gzip volume. Check the image and reopen it.',
+            });
+          }
+        }, finish);
+      }
+      // A forwarded URI can resolve even if the webview cannot read it.
+      // Single-file NIfTI already has a host slice route. Stream the original
+      // file bytes over that same connection only when requested.
+      const external =
+        isGzip || (!externalSource && /\.nii$/i.test(fsPath))
+          ? { hostOnly: true, url: 'niftispy://host/file/' + entryId }
+          : await forwardProxyUrl(proxyUrl, entryId, signal);
+      if (signal.aborted) return true;
       // A separate .img never contains a NIfTI header for the worker.
       if (pair.separateImg) {
         external.hostOnly = true;
@@ -505,31 +535,6 @@ export class LocalVolumeLoader {
       });
 
       if (sliceMode) {
-        if (isGzip) {
-          const statusItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
-          statusItem.text = '$(sync~spin) Preparing remote volume...';
-          statusItem.show();
-          this.gzipIndexStatusItems.set(loadId, statusItem);
-          this.proxy.startGzipIndex(entryId, (pct: number) => {
-            statusItem.text = `$(sync~spin) Preparing remote volume... ${pct}%`;
-          });
-          const finish = () => {
-            signal.removeEventListener('abort', finish);
-            if (!this.gzipIndexStatusItems.delete(loadId)) return;
-            statusItem.dispose();
-          };
-          signal.addEventListener('abort', finish, { once: true });
-          void proxy.whenGzipIndexReady(entryId).then(() => {
-            finish();
-            if (!signal.aborted && proxy.getEntry?.(entryId)?.gzipScan?.failed) {
-              void webview.postMessage({
-                type: 'loadError',
-                loadId,
-                message: 'Cannot verify the complete gzip volume. Check the image and reopen it.',
-              });
-            }
-          }, finish);
-        }
         let preview: Awaited<ReturnType<LocalFileProxy['extractPreviewForWebview']>> = null;
         try {
           preview = await this.proxy.extractPreviewForWebview(entryId, signal);
@@ -636,10 +641,34 @@ export class LocalVolumeLoader {
               .catch(() => {});
           });
           signal.addEventListener('abort', unsubscribe, { once: true });
-          void proxy.whenGzipIndexReady(entryId).finally(() => {
-            signal.removeEventListener('abort', unsubscribe);
-            unsubscribe();
-          });
+          void proxy
+            .whenGzipIndexReady(entryId)
+            .then(async () => {
+              if (signal.aborted || !vscode.workspace.getConfiguration('niftispy').get('enableLOD', true)) return;
+              const scan = proxy.getEntry?.(entryId)?.gzipScan;
+              const lod = scan?.lod;
+              if (!lod || scan?.failed || lod.volume.byteLength > 3 * 1024 * 1024) return;
+              // Restored views may share a backing store with unrelated cache fields.
+              const { factor, outNx, outNy, outNz, volume } = lod;
+              await webview.postMessage({
+                type: 'navigationVolume',
+                loadId,
+                validationToken,
+                entryId,
+                factor,
+                outNx,
+                outNy,
+                outNz,
+                data: volume.slice().buffer,
+              });
+            })
+            .catch(() => {
+              /* Optional. Exact on-demand slices remain available. */
+            })
+            .finally(() => {
+              signal.removeEventListener('abort', unsubscribe);
+              unsubscribe();
+            });
         }
         this.logPerf('[remote-ssh-slice] dispatched preview');
         return true;
@@ -750,8 +779,9 @@ export class LocalVolumeLoader {
     isGzip: boolean = true,
     loadId?: string,
   ): Promise<void> {
-    const CHUNK_SIZE = 4 * 1024 * 1024;
-    const MAX_INFLIGHT = 6;
+    // Bound outstanding IPC payloads so plane replies can interleave.
+    const CHUNK_SIZE = 1024 * 1024;
+    const MAX_INFLIGHT = 2;
     signal.throwIfAborted();
     const file = await fs.promises.open(fsPath, 'r');
     const inflight: Promise<boolean>[] = [];
@@ -792,7 +822,7 @@ export class LocalVolumeLoader {
               fileName: path.basename(fsPath),
               fileSize,
               validationToken,
-              perfExtTiming: { isRemoteSSH: true, path: 'remote-ssh-chunked', compressedBytes: fileSize },
+              perfExtTiming: { isRemoteSSH: true, isGzip, path: 'remote-ssh-chunked', compressedBytes: fileSize },
             }),
           ).catch(() => false),
         );

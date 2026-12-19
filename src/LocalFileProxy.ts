@@ -12,6 +12,7 @@ import { computeSliceMinMax } from './nifti/previewEncoder';
 import { readLocalFilePartial, readHttpPartial, waitForRead } from './io/fileReader';
 import { compressResponse, gunzipAsync, streamingGunzipPreview, streamingHttpGunzipPreview } from './io/compression';
 import { GzipIndex } from './io/gzipIndex';
+import { verifiedUnpackStamp } from './io/gzipUnpack';
 import { GzipScanSession, type GzipOrthoPreview } from './io/gzipScan';
 import { isWanRemote } from './remoteEnv';
 import { localFilePath, type FileEntry } from './proxy/types';
@@ -59,6 +60,7 @@ export class LocalFileProxy {
   private server: http.Server | null = null;
   private port = 0;
   private files = new Map<string, FileEntry>();
+  private readonly unpackStamps = new WeakMap<FileEntry, string>();
   private idCounter = 0;
   /**
    * Capability token for every route. The webview is the only client and
@@ -195,6 +197,7 @@ export class LocalFileProxy {
           if (entry.gzipScan?.isComplete) {
             // A warm unpacked file can serve slices directly. The preview and
             // checkpoints can be reconstructed on demand after a long idle.
+            entry.gzipController?.abort();
             entry.gzipScan = undefined;
             entry.gzipController = undefined;
             entry.gzipIndex = undefined;
@@ -216,6 +219,9 @@ export class LocalFileProxy {
   }
 
   private resetEntry(entry: FileEntry): void {
+    this.unpackStamps.delete(entry);
+    entry.sliceBatches?.forEach((job) => job.controller.abort());
+    entry.sliceBatches?.clear();
     entry.pendingLoad?.controller.abort();
     entry.pendingLoad = undefined;
     entry.gzipController?.abort();
@@ -328,19 +334,29 @@ export class LocalFileProxy {
     const entry = this.files.get(entryId);
     const session = entry ? this.ensureGzipScan(entry) : null;
     if (!session) return Promise.resolve(null);
-    return session.ortho.catch(() => null);
+    const signal = entry?.gzipController?.signal;
+    return (signal ? waitForRead(session.ortho, signal) : session.ortho).catch(() => null);
   }
 
   subscribeGzipPreview(entryId: string, listener: (preview: GzipOrthoPreview) => void): () => void {
     const entry = this.files.get(entryId);
-    return (entry ? this.ensureGzipScan(entry)?.subscribe(listener) : undefined) || (() => {});
+    const scan = entry && this.ensureGzipScan(entry);
+    if (!scan) return () => {};
+    const unsubscribe = scan.subscribe(listener);
+    const signal = entry.gzipController?.signal;
+    signal?.addEventListener('abort', unsubscribe, { once: true });
+    return () => {
+      signal?.removeEventListener('abort', unsubscribe);
+      unsubscribe();
+    };
   }
 
   whenGzipIndexReady(entryId: string): Promise<GzipIndex | null> {
     const entry = this.files.get(entryId);
     const session = entry ? this.ensureGzipScan(entry) : null;
     if (!session) return Promise.resolve(null);
-    return session.done;
+    const signal = entry?.gzipController?.signal;
+    return signal ? waitForRead(session.done, signal).catch(() => null) : session.done;
   }
 
   private ensureGzipScan(entry: FileEntry, onProgress?: (pct: number) => void): GzipScanSession | null {
@@ -365,6 +381,8 @@ export class LocalFileProxy {
       .then((preview) => {
         if (entry.gzipScan !== session) return;
         if (preview.header) entry.headerCache = preview.header;
+        // Warm preview repair can continue while direct slice reads are served.
+        if (session.unpackPath) entry.unpackPath = session.unpackPath;
       })
       .catch(() => {});
     return session;
@@ -394,9 +412,12 @@ export class LocalFileProxy {
     }
     entry.sourceStamp = stamp;
     entry.headerStamp = headerStamp;
-    if (entry.unpackPath && !(await fs.promises.stat(entry.unpackPath).catch(() => null))) {
-      entry.unpackPath = undefined;
-      entry.gzipScan = undefined;
+    const file = entry.unpackPath;
+    if (file) {
+      const checked = await verifiedUnpackStamp(file, this.unpackStamps.get(entry));
+      if (entry.unpackPath !== file) return;
+      if (checked) this.unpackStamps.set(entry, checked);
+      else this.resetEntry(entry);
     }
   }
 

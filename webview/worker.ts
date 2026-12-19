@@ -15,7 +15,6 @@ const volumeControllers = new Map<number, AbortController>();
 const headCache = new Map<string, { totalSize: number; acceptRanges: boolean }>();
 // Track which volume IDs have already received an early preview
 const earlyPreviewSent = new Set<number>();
-const earlyPreviewHeaders = new Map<number, NiiHeader>(); // cache header from early preview
 // Headers supplied by the extension host for formats that have no NIfTI
 // header in the stream (npy/npz/nrrd/mha/mrc/mgh). The downloaded bytes are
 // pure voxels, i.e. voxOffset 0 from the worker's point of view.
@@ -59,13 +58,11 @@ const sliceService = new SliceService({
   maxSliceCache: MAX_SLICE_CACHE,
 });
 
-// Download/transport engine. It owns no state: every map/set is reached through
-// these live getters, and workers' entry points stay here.
+// The message loop owns cancellation and shared preview state.
 const transferHost: TransferHost = {
   getHeadCache: () => headCache,
   getVolumeControllers: () => volumeControllers,
   getEarlyPreviewSent: () => earlyPreviewSent,
-  getEarlyPreviewHeaders: () => earlyPreviewHeaders,
   getHostParsedHeaders: () => hostParsedHeaders,
   cancelVolumeLoad,
   tryFetchPreviewVolume,
@@ -186,6 +183,8 @@ function cancelVolumeLoad(id: number): void {
   const controller = volumeControllers.get(id);
   controller?.abort();
   volumeControllers.delete(id);
+  earlyPreviewSent.delete(id);
+  hostParsedHeaders.delete(id);
 }
 
 /**
@@ -238,6 +237,7 @@ async function tryFetchPreviewVolume(
     if (!resp.ok) return false;
 
     const ab = await resp.arrayBuffer();
+    if (signal.aborted) return false;
     const data = new Uint8Array(ab);
     if (data.length < 4) return false;
 

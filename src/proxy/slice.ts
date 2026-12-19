@@ -1,24 +1,15 @@
 import * as http from 'http';
 import { compressResponse } from '../io/compression';
 import { GzipIndex } from '../io/gzipIndex';
-import { extractSliceFromGzipIndex, type GzipScanSession } from '../io/gzipScan';
+import { extractGzipPlaneBatch, extractSliceFromGzipIndex, type GzipScanSession } from '../io/gzipScan';
 import { readHttpPartial, readLocalFilePartial, waitForRead } from '../io/fileReader';
 import { timepointByteOffset } from '../nifti/headerParser';
-import {
-  extractAxialSliceFromRange,
-  extractLocalSlice,
-  extractLocalSliceRaw,
-  extractSingleSlice,
-  downsampleSlice,
-  sampleSlice,
-} from '../nifti/sliceExtractor';
+import { extractAxialSliceFromRange, extractSingleSlice, downsampleSlice, sampleSlice } from '../nifti/sliceExtractor';
 import type { NiiHeader } from '../nifti/headerParser';
 import { errorMessage, isAbortError } from '../errors';
 import type { FileEntry, RawSliceMeta } from './types';
-
-/** Per-entry slice cache bounds (server-side L2 behind the client cache). */
-const MAX_SLICE_CACHE_ENTRIES = 64;
-const MAX_SLICE_CACHE_BYTES = 64 * 1024 * 1024;
+import { readCachedPlane, trimSliceCache, type InflatePlanes } from './planeBatch';
+export { rawSliceMeta, trimSliceCache } from './planeBatch';
 
 /** Proxy services the slice handler needs; keeps the router free of them. */
 export interface SliceHost {
@@ -52,32 +43,6 @@ export function sliceHeaders(
   return headers;
 }
 
-export function trimSliceCache(entry: FileEntry): void {
-  const cache = entry.sliceCache;
-  if (!cache) return;
-  let bytes = 0;
-  for (const value of cache.values()) bytes += value.data.length;
-  while (cache.size > MAX_SLICE_CACHE_ENTRIES || bytes > MAX_SLICE_CACHE_BYTES) {
-    const oldest = cache.keys().next().value;
-    if (oldest === undefined) break;
-    const value = cache.get(oldest);
-    cache.delete(oldest);
-    if (value) bytes -= value.data.length;
-  }
-}
-
-/** Raw slices only for little-endian 8/16-bit data; others stay Float32. */
-export function rawSliceMeta(header: NiiHeader): RawSliceMeta | null {
-  if (!header || !header.littleEndian) return null;
-  const dtype = header.datatype;
-  if (dtype !== 2 && dtype !== 256 && dtype !== 4 && dtype !== 512) return null;
-  return {
-    dtype,
-    slope: header.scl_slope || 1,
-    inter: header.scl_inter || 0,
-  };
-}
-
 export async function handleSlice(
   entry: FileEntry,
   axis: string,
@@ -88,9 +53,8 @@ export async function handleSlice(
   timeIdx = 0,
   factor = 1,
   /**
-   * Raw (unscaled int16) slices save bytes for the browser worker, which knows
-   * how to expand them. A relay that only forwards bytes (the host-side
-   * Remote-SSH path) needs Float32 instead, so it opts out with allowRaw=false.
+   * The worker and v2 host relay can decode native integer slices. The
+   * legacy relay requests scaled Float32 instead with allowRaw=false.
    */
   allowRaw = true,
 ): Promise<void> {
@@ -101,6 +65,9 @@ export async function handleSlice(
   });
   try {
     if (
+      !Number.isInteger(factor) ||
+      factor < 1 ||
+      factor > 32 ||
       timeIdx < 0 ||
       !Number.isSafeInteger(timeIdx) ||
       !Number.isSafeInteger(idx) ||
@@ -114,6 +81,9 @@ export async function handleSlice(
     const cacheKey = `${entry.id}:${axis}:${idx}:${timeIdx}:${factor}${allowRaw ? '' : ':f32'}`;
     const cached = entry.sliceCache?.get(cacheKey);
     if (cached) {
+      cached.timestamp = Date.now();
+      entry.sliceCache!.delete(cacheKey);
+      entry.sliceCache!.set(cacheKey, cached);
       const h = entry.headerCache!;
       compressResponse(
         cached.data,
@@ -129,10 +99,10 @@ export async function handleSlice(
     const dataFs = entry.unpackPath || host.dataPath(entry);
     const isGzip = !entry.unpackPath && /\.gz(?:$|[?#])/i.test(dataFs || (entry.dataUri || entry.uri).toString());
 
-    const reply = (slice: Float32Array, sampled = false) => {
+    const reply = (slice: Float32Array) => {
       if (ac.signal.aborted) return;
       const h = entry.headerCache!;
-      if (!sampled && factor > 1)
+      if (factor > 1)
         slice = sampleSlice(slice, axis === 'sagittal' ? h.ny : h.nx, axis === 'axial' ? h.ny : h.nz, factor);
       const buf = Buffer.from(slice.buffer, slice.byteOffset, slice.byteLength);
       entry.sliceCache?.set(cacheKey, { data: buf, timestamp: Date.now() });
@@ -146,18 +116,31 @@ export async function handleSlice(
       );
     };
 
-    const replyRaw = (slice: { data: Uint8Array; width: number; height: number }, raw: RawSliceMeta) => {
+    const servePlanes = async (header: NiiHeader, inflate?: InflatePlanes) => {
+      const plane = await readCachedPlane(
+        entry,
+        dataFs,
+        header,
+        axis,
+        idx,
+        timeIdx,
+        factor,
+        allowRaw,
+        ac.signal,
+        inflate,
+      );
       if (ac.signal.aborted) return;
-      const h = entry.headerCache!;
-      const buf = Buffer.from(slice.data.buffer, slice.data.byteOffset, slice.data.byteLength);
-      entry.sliceCache?.set(cacheKey, { data: buf, timestamp: Date.now(), raw });
-      trimSliceCache(entry);
+      if (!plane) {
+        res.writeHead(416);
+        res.end('Invalid slice or timepoint');
+        return;
+      }
       compressResponse(
-        buf,
+        plane.data,
         req,
         res,
         'application/octet-stream',
-        sliceHeaders(h, axis, factor, startedAt, entry.unpackPath ? 'disk-raw' : 'source-raw', raw),
+        sliceHeaders(header, axis, factor, startedAt, plane.source, plane.raw),
       );
     };
 
@@ -173,25 +156,7 @@ export async function handleSlice(
         }
         entry.headerCache = header;
       }
-      const header = entry.headerCache;
-      const rawMeta = allowRaw ? rawSliceMeta(header) : null;
-      if (rawMeta) {
-        const raw = await extractLocalSliceRaw(dataFs, header, axis, idx, timeIdx, factor, ac.signal);
-        if (!raw) {
-          res.writeHead(404);
-          res.end('Slice not found');
-          return;
-        }
-        replyRaw(raw, rawMeta);
-        return;
-      }
-      const slice = await extractLocalSlice(dataFs, header, axis, idx, timeIdx, factor, ac.signal);
-      if (!slice) {
-        res.writeHead(404);
-        res.end('Slice not found');
-        return;
-      }
-      reply(slice, true);
+      await servePlanes(entry.headerCache);
       return;
     }
 
@@ -219,6 +184,22 @@ export async function handleSlice(
           return;
         }
         entry.headerCache = header;
+      }
+      if (timeIdx >= (entry.headerCache.nt || 1)) {
+        res.writeHead(416);
+        res.end('Invalid timepoint');
+        return;
+      }
+      // A non-seekable gzip stream must inflate through the requested frame.
+      // Gather adjacent planes in that pass, with the same sharing and cache
+      // limits as local reads. A failed batch must not allocate the full file.
+      if (entry.sliceCache && (axis === 'coronal' || axis === 'sagittal')) {
+        const header = entry.headerCache;
+        const index = entry.gzipIndex;
+        await servePlanes(header, (first, count, signal) =>
+          extractGzipPlaneBatch(dataFs, header, axis, first, count, timeIdx, signal, index),
+        );
+        return;
       }
       try {
         const slice = await extractSliceFromGzipIndex(
