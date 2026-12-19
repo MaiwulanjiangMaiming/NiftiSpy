@@ -28,6 +28,17 @@ export interface AnalyzePair {
 
 export async function resolveAnalyzePair(headerUri: vscode.Uri): Promise<AnalyzePair> {
   const headerPath = headerUri.fsPath || headerUri.path;
+  if (/\.img$/i.test(headerPath)) {
+    for (const ext of ['.hdr', '.HDR']) {
+      const candidate = withFsPath(headerUri, headerPath.replace(/\.img$/i, ext));
+      try {
+        await vscode.workspace.fs.stat(candidate);
+        return { headerUri: candidate, dataUri: headerUri, separateImg: true };
+      } catch {
+        // Try the other case on a case-sensitive file system.
+      }
+    }
+  }
   if (!isAnalyzeHeaderPath(headerPath)) {
     return { headerUri, dataUri: headerUri, separateImg: false };
   }

@@ -56,7 +56,7 @@ async function viewerHarness() {
       hostSliceMode: true,
       hostSliceEntryId: 'e1',
       currentWebviewId: 'wv',
-      timeIdx: 0,
+      timeIdx: 0, sliceAbortControllers:new Map(), interactiveAxes:new Set(),sliceQualityTimers:{},
       isGzip: false,
       hostPrefetchInflight: inflight,
       hostPrefetchTimers: prefetchTimers,

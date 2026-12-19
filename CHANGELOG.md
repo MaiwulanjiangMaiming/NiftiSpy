@@ -2,6 +2,22 @@
 
 All notable changes to NiftiSpy will be documented in this file.
 
+## [3.2.0] - 2026-12-18
+
+### Fixed
+
+- Validate complete NIfTI and Analyze payloads, including every timepoint. Respect byte order, scalar widths, scaling and paired inputs. Reject truncated data with a visible error.
+- Keep frame selection consistent across rendering, sampling, projection, comparison and export. Scope measurements to the active image, time and slice. Fix sagittal hover coordinates, projected ROI areas, scale labels and anisotropic WebGL viewports.
+- Correct qform geometry, NIfTI-2 fields, affine translation and registration failure reporting. Check reference identity before applying a stored alignment.
+- Refresh replaced files and isolate overlapping remote loads, cancellation, late previews and out-of-order blocks. Release proxy entries, private materializations and pending requests with the owning image. Bound cache eviction when all entries are in use.
+- Fix DICOM stored bits and rescaling, NRRD byte skips and 4D spacing, MetaImage encoding and endianness, MRC origins, NumPy precision and archive selection. List unsupported layouts explicitly in the README.
+
+### Changed
+
+- Add an explicit full-volume action to remote previews. Preserve slice access without forwarded ports. Make diagnostics opt-in, honour the native acceleration switch and allow reusable host disk caches to be disabled.
+- Open a Zarr v2 metadata view from `.zarray`. Report logical chunk counts for all dimensions.
+- Bundle the WASM windowing kernel and report it after initialization. Add automated format comparisons and regression checks for file loading, geometry, rendering and relay behaviour. Run type, lint, formatting and test checks before packaging a release.
+
 ## [3.1.0] - 2026-11-01
 
 ### Changed — Remote-SSH slice transport v2
@@ -15,7 +31,7 @@ All notable changes to NiftiSpy will be documented in this file.
 
 ### Added — Gzipped first-preview frames
 
-- Encode the initial Remote-SSH preview as one versioned binary frame (the `/preview-bin` layout), gzip it at level 1 when the frame is at least 32 KB, and decode it on the webview's stream thread pool. The host sends plane arrays only as a fallback. This removes the synchronous multi-megabyte structured clone on the extension host and cuts the first-image payload on slow links (synthetic benchmark: 5.6 MB → 392 KB).
+- Encode the initial Remote-SSH preview as one versioned binary frame (the `/preview-bin` layout), gzip it at level 1 when the frame is at least 32 KB, and decode it on the webview's stream thread pool. The host sends plane arrays only as a fallback. On the synthetic 512×512×96 int16 fixture, the uncompressed binary preview frame is 1,442,332 bytes and the gzip frame is about 392 KiB.
 - Apply the same transport to parsed remote formats and to the progressive orthogonal preview. Async compression is sequence-guarded so an older frame cannot overwrite a newer one.
 - Seed the client slice cache from the initial and orthogonal previews, making the first wheel ticks around the preview position local cache hits.
 

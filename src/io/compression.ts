@@ -4,7 +4,7 @@ import * as https from 'https';
 import * as fs from 'fs';
 import * as stream from 'stream';
 import * as zlib from 'zlib';
-import { extractAxialSliceFromRange } from '../nifti/sliceExtractor';
+import { decodeVoxel, extractAxialSliceFromRange } from '../nifti/sliceExtractor';
 import { parseNiiHeaderQuick, type NiiHeader } from '../nifti/headerParser';
 import { getAgentForUrl } from './fileReader';
 
@@ -70,242 +70,87 @@ export function gunzipAsync(data: Uint8Array, signal?: AbortSignal): Promise<Uin
   });
 }
 
-export function streamingGunzipPreview(
-  fsPath: string,
-  signal?: AbortSignal,
-): Promise<{
-  header: NiiHeader | null;
-  axialSlice: Float32Array;
-  coronalSlice?: Float32Array;
-  sagittalSlice?: Float32Array;
-}> {
+type GzipSource = { type: 'file'; path: string } | { type: 'http'; url: string };
+
+function openGzipStream(source: GzipSource, signal?: AbortSignal): Promise<stream.Readable> {
+  signal?.throwIfAborted();
+  if (source.type === 'file') return Promise.resolve(fs.createReadStream(source.path, { signal }));
   return new Promise((resolve, reject) => {
-    const gunzip = zlib.createGunzip();
-    const chunks: Buffer[] = [];
-    let totalSize = 0;
-    let resolved = false;
-    let header: NiiHeader | null = null;
-    let firstSliceNeeded = Infinity; // z=0 slice — instant preview
-
-    const fileStream = fs.createReadStream(fsPath);
-    fileStream.pipe(gunzip);
-
-    const onAbort = () => {
-      if (!resolved) {
-        resolved = true;
-        fileStream.destroy();
-        gunzip.destroy();
-        reject(new DOMException('Aborted', 'AbortError'));
-      }
-    };
-    if (signal) {
-      signal.addEventListener('abort', onAbort, { once: true });
-    }
-
-    gunzip.on('data', (chunk: Buffer) => {
-      if (resolved) return;
-      if (signal?.aborted) {
-        gunzip.destroy();
+    const transport = source.url.startsWith('https:') ? https : http;
+    const request = transport.get(source.url, { agent: getAgentForUrl(source.url), signal }, (response) => {
+      if (response.statusCode !== 200) {
+        response.destroy();
+        reject(new Error('HTTP ' + response.statusCode));
         return;
       }
-      chunks.push(chunk);
-      totalSize += chunk.length;
-
-      if (!header && totalSize >= 544) {
-        const buf = Buffer.concat(chunks);
-        header = parseNiiHeaderQuick(new Uint8Array(buf.buffer, buf.byteOffset, buf.length));
-        if (header) {
-          const { nx, ny, voxOffset, bytesPerVoxel } = header;
-          // z=0 slice: right after header — available almost instantly
-          firstSliceNeeded = voxOffset + nx * ny * bytesPerVoxel;
-        }
-      }
-
-      // Send z=0 slice as instant preview, then stop — callers in slice
-      // mode must not pay for a full sequential inflate of a 300MB gzip.
-      if (header && totalSize >= firstSliceNeeded && !resolved) {
-        const buf = Buffer.concat(chunks);
-        const { nx, ny, voxOffset, bytesPerVoxel } = header;
-        const sliceEnd = voxOffset + nx * ny * bytesPerVoxel;
-        if (buf.length >= sliceEnd) {
-          const sliceBytes = new Uint8Array(buf.buffer, buf.byteOffset + voxOffset, nx * ny * bytesPerVoxel);
-          const axialSlice = extractAxialSliceFromRange(sliceBytes, header);
-          resolved = true;
-          fileStream.destroy();
-          gunzip.destroy();
-          resolve({ header, axialSlice });
-        }
-      }
+      resolve(response);
     });
-
-    gunzip.on('end', () => {
-      if (signal) signal.removeEventListener('abort', onAbort);
-      if (!resolved) {
-        const buf = Buffer.concat(chunks);
-        const rawData = new Uint8Array(buf.buffer, buf.byteOffset, buf.length);
-        if (!header) {
-          header = parseNiiHeaderQuick(rawData);
-        }
-        if (header) {
-          const { nx, ny, nz, voxOffset, bytesPerVoxel } = header;
-          // Try center slice first, fall back to z=0
-          const axMid = Math.floor(nz / 2);
-          let sliceStart = voxOffset + axMid * nx * ny * bytesPerVoxel;
-          let sliceEnd = sliceStart + nx * ny * bytesPerVoxel;
-          if (rawData.length < sliceEnd) {
-            // Fall back to z=0
-            sliceStart = voxOffset;
-            sliceEnd = voxOffset + nx * ny * bytesPerVoxel;
-          }
-          let axialSlice: Float32Array;
-          if (rawData.length >= sliceEnd) {
-            const sliceBytes = new Uint8Array(rawData.buffer, rawData.byteOffset + sliceStart, nx * ny * bytesPerVoxel);
-            axialSlice = extractAxialSliceFromRange(sliceBytes, header);
-          } else {
-            axialSlice = new Float32Array(nx * ny);
-          }
-          resolve({ header, axialSlice });
-        } else {
-          reject(new Error('Failed to parse NIfTI header from decompressed data'));
-        }
-      }
-    });
-
-    gunzip.on('error', (err) => {
-      if (signal) signal.removeEventListener('abort', onAbort);
-      if (!resolved) {
-        resolved = true;
-        reject(err);
-      }
-    });
-
-    fileStream.on('error', (err) => {
-      if (signal) signal.removeEventListener('abort', onAbort);
-      if (!resolved) {
-        resolved = true;
-        reject(err);
-      }
-    });
+    request.once('error', reject);
+    request.setTimeout(30_000, () => request.destroy(new Error('Gzip preview request timed out')));
   });
 }
 
-export function streamingHttpGunzipPreview(
-  urlStr: string,
-  signal?: AbortSignal,
-): Promise<{ header: NiiHeader | null; axialSlice: Float32Array }> {
-  return new Promise((resolve, reject) => {
-    const url = new URL(urlStr);
-    const mod = url.protocol === 'https:' ? https : http;
-    const gunzip = zlib.createGunzip();
-    const chunks: Buffer[] = [];
-    let totalSize = 0;
-    let resolved = false;
+/** One sequential read. Retain at most the current sampled plane, even when
+ * a slow source sends small chunks or the header has a large extension. */
+async function* gzipPlanes(source: GzipSource, step: number, signal?: AbortSignal) {
+  const input = await openGzipStream(source, signal);
+  const gunzip = zlib.createGunzip();
+  const onAbort = () => gunzip.destroy(new DOMException('Aborted', 'AbortError'));
+  input.once('error', (err) => gunzip.destroy(err));
+  signal?.addEventListener('abort', onAbort, { once: true });
+  try {
+    signal?.throwIfAborted();
+    input.pipe(gunzip);
     let header: NiiHeader | null = null;
-    let firstSliceNeeded = Infinity; // z=0 slice — instant preview
-
-    const options: http.RequestOptions = {
-      hostname: url.hostname,
-      port: url.port || (url.protocol === 'https:' ? 443 : 80),
-      path: url.pathname + url.search,
-      method: 'GET',
-      agent: getAgentForUrl(urlStr), // reuse keep-alive connections
-    };
-
-    const req = mod.request(options, (res) => {
-      if (res.statusCode !== 200) {
-        reject(new Error(`HTTP ${res.statusCode}`));
-        return;
+    let prefix = Buffer.alloc(0);
+    let offset = 0,
+      planeStart = 0,
+      planeSize = 0;
+    let pieces: Buffer[] = [];
+    for await (const chunk of gunzip) {
+      signal?.throwIfAborted();
+      if (!header) {
+        prefix = Buffer.concat([prefix, chunk.subarray(0, 540 - prefix.length)]);
+        header = parseNiiHeaderQuick(prefix);
+        if (!header && prefix.length >= 540) throw new Error('Invalid NIfTI header');
+        if (header) {
+          planeStart = header.voxOffset;
+          planeSize = header.nx * header.ny * header.bytesPerVoxel;
+        }
       }
-      res.pipe(gunzip);
-
-      const onAbort = () => {
-        if (!resolved) {
-          resolved = true;
-          req.destroy();
-          gunzip.destroy();
-          reject(new DOMException('Aborted', 'AbortError'));
-        }
-      };
-      if (signal) signal.addEventListener('abort', onAbort, { once: true });
-
-      gunzip.on('data', (chunk: Buffer) => {
-        if (resolved) return;
-        if (signal?.aborted) {
-          gunzip.destroy();
-          req.destroy();
-          return;
-        }
-        chunks.push(chunk);
-        totalSize += chunk.length;
-
-        if (!header && totalSize >= 544) {
-          const buf = Buffer.concat(chunks);
-          header = parseNiiHeaderQuick(new Uint8Array(buf.buffer, buf.byteOffset, buf.length));
-          if (header) {
-            const { nx, ny, voxOffset, bytesPerVoxel } = header;
-            // z=0 slice: right after header — available almost instantly
-            firstSliceNeeded = voxOffset + nx * ny * bytesPerVoxel;
-          }
-        }
-
-        // Send z=0 slice as instant preview
-        if (header && totalSize >= firstSliceNeeded && !resolved) {
-          resolved = true;
-          const buf = Buffer.concat(chunks);
-          const rawData = new Uint8Array(buf.buffer, buf.byteOffset, buf.length);
-          const { nx, ny, voxOffset, bytesPerVoxel } = header;
-          const sliceEnd = voxOffset + nx * ny * bytesPerVoxel;
-          if (rawData.length >= sliceEnd) {
-            const sliceBytes = rawData.slice(voxOffset, sliceEnd);
-            const axialSlice = extractAxialSliceFromRange(sliceBytes, header);
-            req.destroy();
-            gunzip.destroy();
-            resolve({ header, axialSlice });
-          }
-        }
-      });
-
-      gunzip.on('end', () => {
-        if (!resolved) {
-          if (header) {
-            const buf = Buffer.concat(chunks);
-            const rawData = new Uint8Array(buf.buffer, buf.byteOffset, buf.length);
-            const { nx, ny, nz, voxOffset, bytesPerVoxel } = header;
-            // Try center slice first, fall back to z=0
-            const axMid = Math.floor(nz / 2);
-            let sliceStart = voxOffset + axMid * nx * ny * bytesPerVoxel;
-            let sliceEnd = sliceStart + nx * ny * bytesPerVoxel;
-            if (rawData.length < sliceEnd) {
-              sliceStart = voxOffset;
-              sliceEnd = voxOffset + nx * ny * bytesPerVoxel;
-            }
-            if (rawData.length >= sliceEnd) {
-              const sliceBytes = rawData.slice(sliceStart, sliceEnd);
-              const axialSlice = extractAxialSliceFromRange(sliceBytes, header);
-              resolve({ header, axialSlice });
-              return;
-            }
-          }
-          reject(new Error('Failed to extract preview from remote gzip'));
-        }
-      });
-
-      gunzip.on('error', (err: Error) => {
-        if (!resolved) {
-          resolved = true;
-          reject(err);
-        }
-      });
-    });
-
-    req.on('error', (err: Error) => {
-      if (!resolved) {
-        resolved = true;
-        reject(err);
+      const end = offset + chunk.length;
+      while (header && planeStart < end) {
+        const start = Math.max(planeStart, offset);
+        const planeEnd = planeStart + planeSize;
+        pieces.push(chunk.subarray(start - offset, Math.min(planeEnd, end) - offset));
+        if (planeEnd > end) break;
+        yield { header, bytes: pieces.length === 1 ? pieces[0] : Buffer.concat(pieces) };
+        pieces = [];
+        planeStart += step * planeSize;
       }
-    });
-    req.end();
-  });
+      offset = end;
+    }
+    throw new Error('Stream ended before enough data for the NIfTI preview');
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
+    input.destroy();
+    gunzip.destroy();
+  }
+}
+
+async function firstGzipPlane(source: GzipSource, signal?: AbortSignal) {
+  for await (const { header, bytes } of gzipPlanes(source, 1, signal)) {
+    return { header, axialSlice: extractAxialSliceFromRange(bytes, header) };
+  }
+  throw new Error('Missing first NIfTI slice');
+}
+
+export function streamingGunzipPreview(fsPath: string, signal?: AbortSignal) {
+  return firstGzipPlane({ type: 'file', path: fsPath }, signal);
+}
+
+export function streamingHttpGunzipPreview(url: string, signal?: AbortSignal) {
+  return firstGzipPlane({ type: 'http', url }, signal);
 }
 
 export interface VolumePreviewResult {
@@ -326,233 +171,36 @@ export interface VolumePreviewResult {
  * Subsampling reduces output bytes and voxel conversion work. Gzip still
  * requires sequential inflation through the last sampled z (near EOF).
  */
-export function streamingGunzipPreviewVolume(
-  source: { type: 'file'; path: string } | { type: 'http'; url: string },
+export async function streamingGunzipPreviewVolume(
+  source: GzipSource,
   factor: number,
   signal?: AbortSignal,
 ): Promise<VolumePreviewResult> {
-  return new Promise((resolve, reject) => {
-    // Clamp must match the proxy's slow-link tiering (up to 32 on VPN links):
-    // an inner [2,8] cap silently downgrades factor=16/32 requests back to 8,
-    // which re-downloads 4x more of the gzip stream than the caller intended.
-    const f = Math.max(2, Math.min(32, Math.floor(factor) || 4));
-    const gunzip = zlib.createGunzip();
-    const chunks: Buffer[] = [];
-    let totalSize = 0;
-    let resolved = false;
-    let header: NiiHeader | null = null;
-    let output: Float32Array | null = null;
-    let outNx = 0,
-      outNy = 0,
-      outNz = 0;
-    let nextNeededZ = 0;
-    let min = Infinity,
-      max = -Infinity;
-    let sourceStream: stream.Readable | null = null;
-    let req: http.ClientRequest | null = null;
-
-    const cleanup = (): void => {
-      try {
-        gunzip.destroy();
-      } catch {
-        /* best-effort cleanup */
+  const f = Math.max(2, Math.min(32, Math.floor(factor) || 4));
+  let volume: Float32Array | undefined;
+  let min = Infinity,
+    max = -Infinity,
+    nextZ = 0;
+  for await (const { header, bytes } of gzipPlanes(source, f, signal)) {
+    const outNx = Math.max(1, Math.floor(header.nx / f));
+    const outNy = Math.max(1, Math.floor(header.ny / f));
+    const outNz = Math.max(1, Math.floor(header.nz / f));
+    volume ??= new Float32Array(outNx * outNy * outNz);
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    for (let y = 0; y < outNy; y++) {
+      for (let x = 0; x < outNx; x++) {
+        const off = (y * header.nx + x) * f * header.bytesPerVoxel;
+        const v = decodeVoxel(bytes, off, header, view);
+        volume[(nextZ * outNy + y) * outNx + x] = v;
+        if (v < min) min = v;
+        if (v > max) max = v;
       }
-      try {
-        (sourceStream as { destroy?: () => void })?.destroy?.();
-      } catch {
-        /* best-effort cleanup */
-      }
-      try {
-        req?.destroy();
-      } catch {
-        /* best-effort cleanup */
-      }
-    };
-
-    const onAbort = (): void => {
-      if (!resolved) {
-        resolved = true;
-        cleanup();
-        reject(new DOMException('Aborted', 'AbortError'));
-      }
-    };
-    if (signal) signal.addEventListener('abort', onAbort, { once: true });
-
-    const tryExtractSlices = (): void => {
-      if (!header || !output) return;
-      const h = header;
-      const nx: number = h.nx,
-        ny: number = h.ny;
-      const voxOffset: number = h.voxOffset;
-      const bpv: number = Math.max(1, h.bytesPerVoxel);
-      const datatype: number = h.datatype;
-      const slope: number = h.scl_slope || 1;
-      const inter: number = h.scl_inter || 0;
-      const le: boolean = h.littleEndian;
-      const sliceByteSize = nx * ny * bpv;
-
-      // Quick guard: do we have enough decompressed data for the next
-      // needed slice?  This avoids O(n) Buffer.concat on every chunk.
-      const nextSliceEnd = voxOffset + nextNeededZ * f * sliceByteSize + sliceByteSize;
-      if (totalSize < nextSliceEnd) return;
-
-      const buf = Buffer.concat(chunks);
-
-      while (nextNeededZ < outNz) {
-        const srcZ = nextNeededZ * f;
-        const sliceStart = voxOffset + srcZ * sliceByteSize;
-        const sliceEnd = sliceStart + sliceByteSize;
-        if (buf.length < sliceEnd) break;
-
-        const sliceBytes = buf.subarray(sliceStart, sliceEnd);
-        const view = new DataView(sliceBytes.buffer, sliceBytes.byteOffset, sliceBytes.byteLength);
-        const outSliceBase = nextNeededZ * outNy * outNx;
-
-        for (let outY = 0; outY < outNy; outY++) {
-          const srcY = outY * f;
-          const rowBase = srcY * nx;
-          const outRowBase = outSliceBase + outY * outNx;
-          for (let outX = 0; outX < outNx; outX++) {
-            const srcX = outX * f;
-            const off = (rowBase + srcX) * bpv;
-            let val: number;
-            switch (datatype) {
-              case 2:
-                val = sliceBytes[off];
-                break;
-              case 4:
-                val = view.getInt16(off, le);
-                break;
-              case 8:
-                val = view.getInt32(off, le);
-                break;
-              case 16:
-                val = view.getFloat32(off, le);
-                break;
-              case 64:
-                val = view.getFloat64(off, le);
-                break;
-              case 256:
-                val = (sliceBytes[off] << 24) >> 24;
-                break;
-              case 512:
-                val = view.getUint16(off, le);
-                break;
-              case 768:
-                val = view.getUint32(off, le);
-                break;
-              default:
-                val = 0;
-            }
-            const scaled = val * slope + inter;
-            output[outRowBase + outX] = scaled;
-            if (scaled < min) min = scaled;
-            if (scaled > max) max = scaled;
-          }
-        }
-        nextNeededZ++;
-      }
-
-      if (nextNeededZ >= outNz && !resolved) {
-        resolved = true;
-        if (min === max) max = min + 1;
-        if (signal) signal.removeEventListener('abort', onAbort);
-        cleanup();
-        resolve({ header, volume: output, min, max, outNx, outNy, outNz });
-      }
-    };
-
-    gunzip.on('data', (chunk: Buffer) => {
-      if (resolved) return;
-      if (signal?.aborted) {
-        cleanup();
-        return;
-      }
-      chunks.push(chunk);
-      totalSize += chunk.length;
-
-      if (!header && totalSize >= 544) {
-        const buf = Buffer.concat(chunks);
-        header = parseNiiHeaderQuick(new Uint8Array(buf.buffer, buf.byteOffset, buf.length));
-        if (header) {
-          outNx = Math.max(1, Math.floor(header.nx / f));
-          outNy = Math.max(1, Math.floor(header.ny / f));
-          outNz = Math.max(1, Math.floor(header.nz / f));
-          output = new Float32Array(outNx * outNy * outNz);
-        }
-      }
-
-      if (header && output) {
-        tryExtractSlices();
-      }
-    });
-
-    gunzip.on('end', () => {
-      if (!resolved) {
-        // Stream ended — if we got at least some slices, resolve with
-        // what we have (remaining voxels stay zero).  Otherwise reject.
-        if (header && output && nextNeededZ > 0) {
-          resolved = true;
-          if (min === max) max = min + 1;
-          if (signal) signal.removeEventListener('abort', onAbort);
-          resolve({ header, volume: output, min, max, outNx, outNy, outNz });
-        } else if (!resolved) {
-          resolved = true;
-          if (signal) signal.removeEventListener('abort', onAbort);
-          reject(new Error('Stream ended before enough data for preview volume'));
-        }
-      }
-    });
-
-    gunzip.on('error', (err: Error) => {
-      if (!resolved) {
-        resolved = true;
-        if (signal) signal.removeEventListener('abort', onAbort);
-        reject(err);
-      }
-    });
-
-    // Create source stream and pipe through gunzip
-    if (source.type === 'file') {
-      sourceStream = fs.createReadStream(source.path);
-      sourceStream.on('error', (err: Error) => {
-        if (!resolved) {
-          resolved = true;
-          if (signal) signal.removeEventListener('abort', onAbort);
-          reject(err);
-        }
-      });
-      sourceStream.pipe(gunzip);
-    } else {
-      const url = new URL(source.url);
-      const mod = url.protocol === 'https:' ? https : http;
-      const options: http.RequestOptions = {
-        hostname: url.hostname,
-        port: url.port || (url.protocol === 'https:' ? 443 : 80),
-        path: url.pathname + url.search,
-        method: 'GET',
-        agent: getAgentForUrl(source.url),
-      };
-      req = mod.request(options, (res) => {
-        if (res.statusCode !== 200) {
-          if (!resolved) {
-            resolved = true;
-            if (signal) signal.removeEventListener('abort', onAbort);
-            reject(new Error(`HTTP ${res.statusCode}`));
-          }
-          return;
-        }
-        sourceStream = res;
-        res.pipe(gunzip);
-      });
-      req.on('error', (err: Error) => {
-        if (!resolved) {
-          resolved = true;
-          if (signal) signal.removeEventListener('abort', onAbort);
-          reject(err);
-        }
-      });
-      req.end();
     }
-  });
+    if (++nextZ === outNz) {
+      if (!Number.isFinite(min)) min = 0;
+      if (!Number.isFinite(max) || min === max) max = min + 1;
+      return { header, volume, min, max, outNx, outNy, outNz };
+    }
+  }
+  throw new Error('Missing NIfTI preview volume');
 }

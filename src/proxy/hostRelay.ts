@@ -173,12 +173,5 @@ export function fetchHostSlice(url: string, options: HostSliceRelayOptions = {})
       req.destroy(new Error(`host slice request timed out after ${timeoutMs}ms`));
     });
     req.on('error', (err) => finish(() => reject(err)));
-    options.signal?.addEventListener(
-      'abort',
-      () => {
-        req.destroy(new DOMException('Aborted', 'AbortError'));
-      },
-      { once: true },
-    );
   });
 }

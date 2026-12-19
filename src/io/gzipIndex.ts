@@ -321,7 +321,9 @@ async function inflateAndIndex(
   });
 
   const strm = new ZStream();
-  const init = zlibInflateInit2(strm, -15);
+  // Index the wrapped stream so inflate verifies the gzip trailer (CRC
+  // and ISIZE). Individual range reads still start at raw checkpoints.
+  const init = zlibInflateInit2(strm, 31);
   if (init !== Z_OK) throw new Error('Failed to start raw inflate');
 
   const window = Buffer.alloc(WINDOW_SIZE);
@@ -332,7 +334,8 @@ async function inflateAndIndex(
   const inBuf = Buffer.alloc(IN_CHUNK);
   const outBuf = new Uint8Array(OUT_CHUNK);
   strm.output = outBuf;
-  let filePos = headerLen;
+  let filePos = 0;
+  let complete = false;
 
   try {
     while (filePos < fileSize || strm.avail_in > 0) {
@@ -365,7 +368,7 @@ async function inflateAndIndex(
       const atBlockEnd = (dataType & 128) !== 0 && (dataType & 64) === 0;
       if (atBlockEnd && produced - lastSync >= SPACING) {
         index.entries.push({
-          compressedOffset: strm.total_in,
+          compressedOffset: strm.total_in - headerLen,
           bits: dataType & 7,
           decompressedOffset: produced,
           window: snapshotWindow(window, winFill),
@@ -373,7 +376,10 @@ async function inflateAndIndex(
         lastSync = produced;
       }
 
-      if (ret === Z_STREAM_END) break;
+      if (ret === Z_STREAM_END) {
+        complete = true;
+        break;
+      }
       if (ret !== Z_OK && ret !== Z_BUF_ERROR) {
         throw new Error(strm.msg || `gzip inflate failed (${ret})`);
       }
@@ -387,6 +393,7 @@ async function inflateAndIndex(
     zlibInflateEnd(strm);
   }
 
+  if (!complete) throw new Error('Truncated gzip stream');
   if (onProgress) onProgress(100);
   return index;
 }
@@ -438,7 +445,7 @@ export async function saveCachedIndex(fsPath: string, index: GzipIndex): Promise
     buf.writeDoubleLE(stat.mtimeMs, off);
     off += 8;
     indexData.copy(buf, off);
-    await fs.promises.writeFile(cachePath, buf);
+    await fs.promises.writeFile(cachePath, buf, { mode: 0o600 });
   } catch {
     // Sidecar write is best-effort; a missing cache just rebuilds next time.
   }

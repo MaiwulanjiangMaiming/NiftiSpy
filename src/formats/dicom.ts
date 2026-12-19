@@ -6,11 +6,9 @@ import {
   lpsToRas,
   makeNiftiHeader,
   normalize3,
-  readFileBytes,
   readRange,
   sformFromDirections,
   tempFilesFor,
-  toU8,
   writeTempVolume,
 } from './header';
 import type { ParseOptions, ParsedVolume, VolumeFormat } from './types';
@@ -27,10 +25,14 @@ const TAG = {
   photometric: 0x00280004,
   numberOfFrames: 0x00280008,
   bitsAllocated: 0x00280100,
+  bitsStored: 0x00280101,
+  highBit: 0x00280102,
+  sharedFunctionalGroups: 0x52009229,
+  perFrameFunctionalGroups: 0x52009230,
   pixelRepresentation: 0x00280103,
   pixelSpacing: 0x00280030,
-  rescaleIntercept: 0x00281053,
-  rescaleSlope: 0x00281052,
+  rescaleIntercept: 0x00281052,
+  rescaleSlope: 0x00281053,
   sliceThickness: 0x00180050,
   spacingBetweenSlices: 0x00180088,
   imagePosition: 0x00200032,
@@ -47,6 +49,8 @@ const NEEDED = new Set<number>([
   TAG.photometric,
   TAG.numberOfFrames,
   TAG.bitsAllocated,
+  TAG.bitsStored,
+  TAG.highBit,
   TAG.pixelRepresentation,
   TAG.pixelSpacing,
   TAG.rescaleIntercept,
@@ -66,6 +70,7 @@ interface Scan {
   tags: Map<number, Uint8Array>;
   pixelOffset: number;
   pixelLength: number;
+  wordPixels: boolean;
   /** NIfTI datatype when the pixel data element is float, else 0. */
   floatDatatype: number;
 }
@@ -113,11 +118,16 @@ export const dicomFormat: VolumeFormat = {
     }
 
     let datatype = scan.floatDatatype;
-    let bits = 32;
-    if (scan.floatDatatype === 64) bits = 64;
+    let stored = 0;
+    let signed = false;
     if (!datatype) {
-      bits = readUS(tags.get(TAG.bitsAllocated), syntax.littleEndian);
-      const signed = (readUS(tags.get(TAG.pixelRepresentation), syntax.littleEndian) || 0) === 1;
+      const bits = readUS(tags.get(TAG.bitsAllocated), syntax.littleEndian);
+      signed = readUS(tags.get(TAG.pixelRepresentation), syntax.littleEndian) === 1;
+      stored = tags.has(TAG.bitsStored) ? readUS(tags.get(TAG.bitsStored), syntax.littleEndian) : bits;
+      const high = tags.has(TAG.highBit) ? readUS(tags.get(TAG.highBit), syntax.littleEndian) : stored - 1;
+      if (stored < 1 || stored > bits || high !== stored - 1) {
+        throw new Error('invalid or unsupported DICOM BitsStored / HighBit layout');
+      }
       if (bits === 8) datatype = signed ? 256 : 2;
       else if (bits === 16) datatype = signed ? 4 : 512;
       else if (bits === 32) datatype = signed ? 8 : 768;
@@ -127,10 +137,16 @@ export const dicomFormat: VolumeFormat = {
       datatype === 2 || datatype === 256 ? 1 : datatype === 4 || datatype === 512 ? 2 : datatype === 64 ? 8 : 4;
 
     const frameBytes = rows * cols * bpv;
-    const available = Math.floor(scan.pixelLength / frameBytes);
-    if (available < 1) throw new Error('truncated DICOM pixel data');
-    const declared = parseInt(readString(tags.get(TAG.numberOfFrames)), 10) || 0;
-    const nz = Math.max(1, Math.min(declared || available, available));
+    const nz = Number(readString(tags.get(TAG.numberOfFrames)) || '1');
+    if (!Number.isSafeInteger(nz) || nz < 1) throw new Error('invalid DICOM NumberOfFrames');
+    const voxelBytes = frameBytes * nz;
+    if (!Number.isSafeInteger(voxelBytes) || voxelBytes > scan.pixelLength) {
+      throw new Error('truncated DICOM pixel data');
+    }
+    // DICOM value fields may contain one trailing byte for even alignment.
+    if (scan.pixelLength > voxelBytes + (voxelBytes % 2)) {
+      throw new Error('DICOM frame count does not match pixel data');
+    }
 
     const spacing = readDS(tags.get(TAG.pixelSpacing));
     const dx = spacing[1] > 0 ? spacing[1] : 1;
@@ -141,11 +157,6 @@ export const dicomFormat: VolumeFormat = {
 
     const slope = readDS(tags.get(TAG.rescaleSlope))[0] || 1;
     const inter = readDS(tags.get(TAG.rescaleIntercept))[0] || 0;
-
-    const voxelBytes = rows * cols * nz * bpv;
-    if (scan.pixelOffset + voxelBytes > fileSize) {
-      throw new Error('truncated DICOM pixel data');
-    }
 
     // ImageOrientationPatient / ImagePositionPatient are in LPS; convert the
     // row/column directions and origin to RAS for the viewer's sform.
@@ -170,6 +181,7 @@ export const dicomFormat: VolumeFormat = {
       dy,
       dz,
       datatype,
+      units: spacing.length >= 2 ? 2 : 0,
       voxOffset: scan.pixelOffset,
       slope,
       inter,
@@ -177,29 +189,47 @@ export const dicomFormat: VolumeFormat = {
       descrip: `DICOM ${cols}×${rows}×${nz}`,
     });
 
-    if (opts.memory) {
-      // Keep the whole file so header.voxOffset stays absolute (zero-copy).
-      const source = toU8(await readFileBytes(filePath));
-      if (syntax.littleEndian) return { header, rawData: source };
-      const swapped = ensureLittleEndian(source.subarray(scan.pixelOffset, scan.pixelOffset + voxelBytes), bpv);
-      header.voxOffset = 0;
-      return { header, rawData: swapped };
-    }
-
-    if (syntax.littleEndian) {
-      // Remote-SSH: slices are pread from the original file.
+    const needsUnpack = stored > 0 && stored < bpv * 8;
+    if (syntax.littleEndian && !needsUnpack) {
+      if (opts.memory) {
+        // Pass only pixels to the viewer, excluding patient and study tags.
+        const rawData = await readRange(filePath, scan.pixelOffset, scan.pixelOffset + voxelBytes);
+        if (rawData.length !== voxelBytes) throw new Error('truncated DICOM pixel data');
+        header.voxOffset = 0;
+        return { header, rawData };
+      }
       return { header, dataPath: filePath };
     }
 
-    // Big-endian transfer syntax: swap once, then serve random slices.
-    const raw = await readRange(filePath, scan.pixelOffset, scan.pixelOffset + voxelBytes);
-    const swapped = ensureLittleEndian(raw, bpv);
-    const stamp = await fileStamp([filePath]);
-    const temp = await writeTempVolume(swapped, stamp ? `dcm:${stamp}:be` : undefined);
+    // Normalize once so memory and random-access slices interpret the same bits.
+    // In explicit big endian, 8-bit OW stores pairs of pixels in a 16-bit
+    // word. Its padding byte precedes the final odd pixel on disk. OB is
+    // already in pixel order, independent of the transfer syntax.
+    const packedWords = !syntax.littleEndian && bpv === 1 && scan.wordPixels;
+    const readLength = packedWords ? voxelBytes + (voxelBytes % 2) : voxelBytes;
+    if (readLength > scan.pixelLength) throw new Error('truncated DICOM pixel word');
+    const raw = await readRange(filePath, scan.pixelOffset, scan.pixelOffset + readLength);
+    if (raw.length !== readLength) throw new Error('truncated DICOM pixel data');
+    const little = syntax.littleEndian ? raw : ensureLittleEndian(raw, packedWords ? 2 : bpv).subarray(0, voxelBytes);
+    if (needsUnpack) unpackStoredBits(little, bpv, stored, signed);
     header.voxOffset = 0;
+    if (opts.memory) return { header, rawData: little };
+    const stamp = await fileStamp([filePath]);
+    const temp = await writeTempVolume(little, stamp ? `dcm:v3:${stamp}:${stored}:${datatype}` : undefined);
     return { header, dataPath: temp, tempFiles: tempFilesFor(temp) };
   },
 };
+
+// Unused high bits are unspecified. Shift them out and extend the stored sign
+// bit (or zero-extend for unsigned pixels) into the original container width.
+function unpackStoredBits(data: Uint8Array, bytes: number, stored: number, signed: boolean): void {
+  const pixels = bytes === 1 ? data : bytes === 2 ? new Uint16Array(data.buffer) : new Uint32Array(data.buffer);
+  const shift = 32 - stored;
+  for (let i = 0; i < pixels.length; i++) {
+    const left = pixels[i] << shift;
+    pixels[i] = signed ? left >> shift : left >>> shift;
+  }
+}
 
 function grow(limit: number, fileSize: number): number {
   return Math.min(fileSize, limit * 4);
@@ -232,7 +262,7 @@ function scanMeta(buf: Uint8Array, fileSize: number): { datasetStart: number; sy
     if (pos + hdr + len > fileSize) throw new Error('truncated DICOM meta information');
     if (((group << 16) | element) === TAG.transferSyntax) {
       if (pos + hdr + len > buf.length) return null;
-      uid = String.fromCharCode(...buf.subarray(pos + hdr, pos + hdr + len)).replace(/\0+$/, '');
+      uid = readString(buf.subarray(pos + hdr, pos + hdr + len));
     }
     pos += hdr + len;
   }
@@ -263,7 +293,7 @@ function syntaxForUid(uid: string): Syntax {
       if (uid.startsWith('1.2.840.10008.1.2.4') || uid === '1.2.840.10008.1.2.5') {
         throw new Error('compressed DICOM is not supported; export an uncompressed copy or NIfTI');
       }
-      return { explicit: true, littleEndian: true };
+      throw new Error('unsupported DICOM transfer syntax');
   }
 }
 
@@ -283,6 +313,13 @@ function scanDataset(buf: Uint8Array, start: number, fileSize: number, syntax: S
     const { hdr, len } = header;
     const key = (group << 16) | element;
 
+    // Enhanced objects can vary both geometry and scaling per frame. A
+    // single sform and slope cannot safely represent them in this viewer.
+    if (key === TAG.sharedFunctionalGroups || key === TAG.perFrameFunctionalGroups) {
+      throw new Error(
+        'Enhanced DICOM functional groups are not supported. Convert to NIfTI to preserve per-frame geometry and scaling.',
+      );
+    }
     if (len === 0xffffffff) {
       if (group === 0x7fe0) throw new Error('compressed DICOM is not supported');
       const next = skipUndefinedSequence(buf, pos + hdr, fileSize, syntax);
@@ -297,6 +334,7 @@ function scanDataset(buf: Uint8Array, start: number, fileSize: number, syntax: S
         tags,
         pixelOffset: pos + hdr,
         pixelLength: len,
+        wordPixels: syntax.explicit && String.fromCharCode(buf[pos + 4], buf[pos + 5]) === 'OW',
         floatDatatype: key === TAG.floatPixelData ? 16 : key === TAG.doubleFloatPixelData ? 64 : 0,
       };
     }

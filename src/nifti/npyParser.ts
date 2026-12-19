@@ -142,12 +142,14 @@ export function parseNpyVolume(source: Uint8Array): NpyVolume {
     rawData = new Uint8Array(out.buffer);
     outOffset = 0;
   } else if ((layout.kind === 'i' || layout.kind === 'u') && bytes === 8) {
-    // 64-bit ints are uncommon in imaging; widen to float64 for display.
+    // Float64 is exact for safe integers, unlike a Float32 preview.
     const view = new DataView(file.buffer, file.byteOffset + voxOffset, layout.voxelCount * 8);
     const out = new Float64Array(layout.voxelCount);
     const le = layout.order !== '>';
     for (let i = 0; i < layout.voxelCount; i++) {
-      out[i] = layout.kind === 'i' ? Number(view.getBigInt64(i * 8, le)) : Number(view.getBigUint64(i * 8, le));
+      const value = layout.kind === 'i' ? Number(view.getBigInt64(i * 8, le)) : Number(view.getBigUint64(i * 8, le));
+      if (!Number.isSafeInteger(value)) throw new Error('NumPy integer exceeds the exact display range (±2^53 − 1)');
+      out[i] = value;
     }
     rawData = new Uint8Array(out.buffer);
     outOffset = 0;

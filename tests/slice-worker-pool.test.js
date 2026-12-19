@@ -78,3 +78,14 @@ test('a failed postMessage releases its worker instead of exhausting the pool', 
   respond(ctx, { id, index: 2 });
   await pending;
 });
+
+test('initial workers and crash replacements inherit the selected source identity', async () => {
+  const { ctx, sent } = poolRuntime();
+  const identity = { type: 'setFileHash', fileName: 'same.nii', identity: 'folder/b|v3', fileSize: 1234 };
+  ctx.SliceWorkerPool.identity = identity;
+  const pool = await ctx.getSlicePool();
+  assert.deepEqual(sent, [identity]);
+  pool.retire(pool.workers[0]);
+  assert.deepEqual(sent, [identity, identity]);
+  pool.terminate();
+});

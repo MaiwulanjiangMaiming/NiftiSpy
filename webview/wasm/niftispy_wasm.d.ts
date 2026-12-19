@@ -1,39 +1,19 @@
 /* tslint:disable */
 /* eslint-disable */
 
-export function wasm_apply_window_level(data: Float32Array, window_level: number, window_width: number, global_min: number, global_max: number): Uint8Array;
-
-export function wasm_extract_preview(data: Uint8Array): string | undefined;
-
-export function wasm_extract_slice(data: Uint8Array, header_json: string, axis: string, index: number): Uint8Array | undefined;
-
-export function wasm_extract_slice_downsampled(data: Uint8Array, header_json: string, axis: string, index: number, factor: number): Uint8Array | undefined;
-
-export function wasm_get_volume_stats(data: Uint8Array, header_json: string): string | undefined;
+export function wasm_apply_window_level(data: Float32Array, window_low: number, window_width: number, global_min: number, global_max: number): Uint8Array;
 
 export function wasm_has_simd(): boolean;
-
-export function wasm_parse_header(data: Uint8Array): string | undefined;
-
-export function wasm_resample_slice(data: Float32Array, src_width: number, src_height: number, dst_width: number, dst_height: number): Uint8Array;
 
 export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembly.Module;
 
 export interface InitOutput {
     readonly memory: WebAssembly.Memory;
-    readonly wasm_apply_window_level: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
-    readonly wasm_extract_preview: (a: number, b: number) => [number, number];
-    readonly wasm_extract_slice: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];
-    readonly wasm_extract_slice_downsampled: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number];
-    readonly wasm_get_volume_stats: (a: number, b: number, c: number, d: number) => [number, number];
+    readonly wasm_apply_window_level: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => void;
     readonly wasm_has_simd: () => number;
-    readonly wasm_parse_header: (a: number, b: number) => [number, number];
-    readonly wasm_resample_slice: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
-    readonly __wbindgen_externrefs: WebAssembly.Table;
-    readonly __wbindgen_malloc: (a: number, b: number) => number;
-    readonly __wbindgen_free: (a: number, b: number, c: number) => void;
-    readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
-    readonly __wbindgen_start: () => void;
+    readonly __wbindgen_add_to_stack_pointer: (a: number) => number;
+    readonly __wbindgen_export: (a: number, b: number) => number;
+    readonly __wbindgen_export2: (a: number, b: number, c: number) => void;
 }
 
 export type SyncInitInput = BufferSource | WebAssembly.Module;

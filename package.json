@@ -2,7 +2,7 @@
   "name": "niftispy",
   "displayName": "NiftiSpy",
   "description": "High-performance NIfTI medical image viewer with streaming, Range requests, and WebWorker parsing",
-  "version": "3.1.0",
+  "version": "3.2.0",
   "publisher": "MaiwulanjiangMaiming",
   "repository": {
     "type": "git",
@@ -108,6 +108,9 @@
         "selector": [
           {
             "filenamePattern": "*.zarr"
+          },
+          {
+            "filenamePattern": "**/.zarray"
           }
         ],
         "priority": "default"
@@ -283,7 +286,7 @@
             "webgl",
             "canvas"
           ],
-          "description": "Slice rendering backend"
+          "description": "Canvas is the default for auto and canvas. Select webgl to opt into GPU slice rendering with Canvas fallback."
         },
         "niftispy.fullVolumePolicy": {
           "type": "string",
@@ -304,7 +307,7 @@
             "auto",
             "force"
           ],
-          "description": "Native acceleration policy"
+          "description": "Controls the optional native host module. Off disables new native calls. Force warns once if the module is unavailable. Webview WASM is independent."
         },
         "niftispy.showPerfReport": {
           "type": "boolean",
@@ -315,7 +318,7 @@
           "type": "number",
           "default": 4096,
           "minimum": 0,
-          "description": "Disk budget in MiB for seekable remote gzip caches and previews. Old entries are evicted by last access. Set to 0 to use gzip indexes without an unpacked cache."
+          "description": "Disk budget in MiB for seekable remote gzip caches and previews. Old entries are evicted by last access. Set to 0 to disable reusable host disk caches for new loads. Temporary files may still be needed. Existing files and browser storage are unaffected."
         },
         "niftispy.remoteCacheDirectory": {
           "type": "string",
@@ -331,13 +334,13 @@
     "build:worker": "esbuild webview/worker.ts --bundle --platform=browser --target=es2020 --outfile=dist/worker.js --sourcemap",
     "build:regworker": "esbuild webview/regWorker.ts --bundle --platform=browser --target=es2020 --outfile=dist/regWorker.js --sourcemap",
     "build": "npm run build:ext && npm run build:viewer && npm run build:worker && npm run build:regworker",
+    "build:wasm": "node scripts/build-wasm.js",
     "build:prod:ext": "esbuild src/extension.ts --bundle --platform=node --external:vscode --outfile=dist/extension.js --sourcemap --minify",
     "build:prod:viewer": "esbuild webview/viewer.ts --bundle --platform=browser --target=es2020 --outfile=dist/viewer.js --sourcemap --minify",
     "build:prod:worker": "esbuild webview/worker.ts --bundle --platform=browser --target=es2020 --outfile=dist/worker.js --sourcemap --minify",
     "build:prod:regworker": "esbuild webview/regWorker.ts --bundle --platform=browser --target=es2020 --outfile=dist/regWorker.js --sourcemap --minify",
     "build:prod": "npm run build:prod:ext && npm run build:prod:viewer && npm run build:prod:worker && npm run build:prod:regworker",
     "build:native": "node scripts/build-native.js",
-    "build:wasm": "wasm-pack build native-wasm --target web --out-dir ../webview/wasm --out-name niftispy_wasm -- --features simd128 2>/dev/null || wasm-pack build native-wasm --target web --out-dir ../webview/wasm --out-name niftispy_wasm",
     "watch": "concurrently \"npm run build:ext -- --watch\" \"npm run build:viewer -- --watch\" \"npm run build:worker -- --watch\" \"npm run build:regworker -- --watch\"",
     "package": "npm run build:prod && vsce package --no-dependencies",
     "test": "node --test tests/*.test.js",

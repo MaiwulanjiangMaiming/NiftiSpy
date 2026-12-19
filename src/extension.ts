@@ -143,6 +143,15 @@ export async function activate(context: vscode.ExtensionContext) {
   );
   const volumeCache = new VolumeCache(5, cacheBudgetMB * 1024 * 1024);
   const provider = new NiiEditorProvider(context, volumeCache);
+  // Local-only sessions never start a proxy, but still need idle cache eviction.
+  const cacheTimer = setInterval(() => volumeCache.cleanup(), 30_000);
+  cacheTimer.unref();
+  context.subscriptions.push(provider, {
+    dispose() {
+      clearInterval(cacheTimer);
+      volumeCache.clear();
+    },
+  });
 
   // Register keyboard shortcut commands
   const postToActiveWebview = (msg: Record<string, unknown>) => provider.postToActiveWebview(msg);
@@ -205,17 +214,13 @@ export async function activate(context: vscode.ExtensionContext) {
           let zarrInfo: string;
           try {
             const zarrProvider = new ZarrVolumeProvider(zarrPath);
-            const info = await zarrProvider.getInfo();
-            const dims = zarrProvider.getDimensions();
-            const chunk = zarrProvider.getChunkSize();
-            const voxel = zarrProvider.getVoxelSize();
-            const totalChunks = zarrProvider.getTotalChunksCount();
-            zarrInfo = `Zarr v2 dataset: ${dims.nx}×${dims.ny}×${dims.nz} · chunk ${chunk.cx}×${chunk.cy}×${chunk.cz} · ${totalChunks} chunks · dtype ${info.datatype} · spacing ${voxel.dx}×${voxel.dy}×${voxel.dz}`;
+            zarrInfo = await zarrProvider.describeMetadata();
           } catch (err) {
             zarrInfo = `Error loading Zarr metadata: ${errorMessage(err)}`;
           }
 
           const version = context.extension.packageJSON.version;
+          const safeInfo = zarrInfo.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
           webview.html = /* html */ `<!DOCTYPE html>
 <html lang="en">
@@ -236,7 +241,7 @@ h1{color:#e94560;margin-bottom:16px;font-size:24px}
 <body>
 <div class="container">
   <h1>Zarr Metadata</h1>
-  <div class="info">${zarrInfo}</div>
+  <div class="info">${safeInfo}</div>
   <div class="note">Volume rendering for Zarr is not wired into the viewer yet. Convert the array to <code>.npy</code> or <code>.nii.gz</code> to visualize it.</div>
   <div class="version">NiftiSpy v${version}</div>
 </div>

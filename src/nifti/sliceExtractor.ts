@@ -3,11 +3,12 @@ import { timepointByteOffset, type NiiHeader } from './headerParser';
 
 export function decodeVoxel(bytes: Uint8Array, offset: number, header: NiiHeader, view?: DataView): number {
   const bpv = Math.max(1, header.bitpix / 8);
-  if (offset + bpv > bytes.length) return 0;
+  if (offset < 0 || offset + bpv > bytes.length) throw new Error('Truncated NIfTI voxel data');
   const dv = view ?? new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const le = header.littleEndian;
-  const slope = header.scl_slope || 1;
-  const inter = header.scl_inter || 0;
+  const scaled = Number.isFinite(header.scl_slope) && header.scl_slope !== 0;
+  const slope = scaled ? header.scl_slope : 1;
+  const inter = scaled ? header.scl_inter || 0 : 0;
   let val: number;
   switch (header.datatype) {
     case 2:
@@ -35,54 +36,18 @@ export function decodeVoxel(bytes: Uint8Array, offset: number, header: NiiHeader
       val = dv.getUint32(offset, le);
       break;
     default:
-      val = 0;
+      throw new Error('Unsupported scalar datatype: ' + header.datatype);
   }
   return val * slope + inter;
 }
 
 export function extractAxialSliceFromRange(sliceBytes: Uint8Array, header: NiiHeader): Float32Array {
-  const { nx, ny, datatype, scl_slope, scl_inter, littleEndian } = header;
-  const bpv = Math.max(1, header.bitpix / 8);
-  const le = littleEndian;
-  const slope = scl_slope || 1;
-  const inter = scl_inter || 0;
-  const n = nx * ny;
+  const n = header.nx * header.ny;
+  const bpv = header.bitpix / 8;
+  if (n * bpv > sliceBytes.byteLength) throw new Error('Truncated NIfTI axial slice');
   const slice = new Float32Array(n);
   const view = new DataView(sliceBytes.buffer, sliceBytes.byteOffset, sliceBytes.byteLength);
-
-  for (let i = 0; i < n; i++) {
-    const off = i * bpv;
-    let val: number;
-    switch (datatype) {
-      case 2:
-        val = sliceBytes[off];
-        break;
-      case 4:
-        val = view.getInt16(off, le);
-        break;
-      case 8:
-        val = view.getInt32(off, le);
-        break;
-      case 16:
-        val = view.getFloat32(off, le);
-        break;
-      case 64:
-        val = view.getFloat64(off, le);
-        break;
-      case 256:
-        val = (sliceBytes[off] << 24) >> 24;
-        break;
-      case 512:
-        val = view.getUint16(off, le);
-        break;
-      case 768:
-        val = view.getUint32(off, le);
-        break;
-      default:
-        val = 0;
-    }
-    slice[i] = val * slope + inter;
-  }
+  for (let i = 0; i < n; i++) slice[i] = decodeVoxel(sliceBytes, i * bpv, header, view);
   return slice;
 }
 
@@ -128,6 +93,7 @@ export async function extractLocalSlice(
   signal?: AbortSignal,
 ): Promise<Float32Array | null> {
   const { nx, ny, nz, voxOffset } = header;
+  if (!['axial', 'coronal', 'sagittal'].includes(axis)) return null;
   const limit = axis === 'axial' ? nz : axis === 'coronal' ? ny : nx;
   if (!Number.isInteger(idx) || idx < 0 || idx >= limit) return null;
   const f = Math.max(1, Math.min(32, Math.floor(factor) || 1));
@@ -138,8 +104,9 @@ export async function extractLocalSlice(
   const out = new Float32Array(w * h);
   const bpv = Math.max(1, header.bitpix / 8),
     rowBytes = nx * bpv;
-  const slope = header.scl_slope || 1;
-  const inter = header.scl_inter || 0;
+  const scaled = Number.isFinite(header.scl_slope) && header.scl_slope !== 0;
+  const slope = scaled ? header.scl_slope : 1;
+  const inter = scaled ? header.scl_inter || 0 : 0;
   const base = voxOffset + timepointByteOffset(header, timeIdx);
   const fd = await fs.promises.open(fsPath, 'r');
   const scratch = Buffer.allocUnsafe(Math.min(8 * 1024 * 1024, axis === 'sagittal' ? rowBytes * ny : rowBytes));
@@ -223,10 +190,11 @@ export async function extractLocalSliceRaw(
   signal?: AbortSignal,
 ): Promise<RawLocalSlice | null> {
   const { nx, ny, nz, voxOffset } = header;
+  if (!['axial', 'coronal', 'sagittal'].includes(axis)) return null;
   const limit = axis === 'axial' ? nz : axis === 'coronal' ? ny : nx;
   if (!Number.isInteger(idx) || idx < 0 || idx >= limit) return null;
   const bpv = Math.max(1, header.bitpix / 8);
-  if (bpv > 2 || !header.littleEndian) return null;
+  if (![2, 4, 256, 512].includes(header.datatype) || bpv > 2 || !header.littleEndian) return null;
 
   const f = Math.max(1, Math.min(32, Math.floor(factor) || 1));
   const width = axis === 'sagittal' ? ny : nx;
@@ -326,67 +294,10 @@ export function extractPreviewSlices(
   rawData: Uint8Array,
   header: NiiHeader,
 ): { axial: Float32Array; coronal: Float32Array; sagittal: Float32Array } | null {
-  const { nx, ny, nz, datatype, scl_slope, scl_inter, littleEndian, voxOffset } = header;
-  const n = nx * ny * nz;
-  const bpv = Math.max(1, header.bitpix / 8);
-  const dataStart = voxOffset;
-  const dataEnd = dataStart + n * bpv;
-  if (rawData.length < dataEnd) return null;
-
-  const le = littleEndian;
-  const slope = scl_slope || 1;
-  const inter = scl_inter || 0;
-  const view = new DataView(rawData.buffer, rawData.byteOffset, rawData.byteLength);
-
-  function getVoxel(idx: number): number {
-    const off = dataStart + idx * bpv;
-    switch (datatype) {
-      case 2:
-        return rawData[off];
-      case 4:
-        return view.getInt16(off, le);
-      case 8:
-        return view.getInt32(off, le);
-      case 16:
-        return view.getFloat32(off, le);
-      case 64:
-        return view.getFloat64(off, le);
-      case 256:
-        return (rawData[off] << 24) >> 24;
-      case 512:
-        return view.getUint16(off, le);
-      case 768:
-        return view.getUint32(off, le);
-      default:
-        return 0;
-    }
-  }
-
-  const axMid = Math.floor(nz / 2);
-  const coMid = Math.floor(ny / 2);
-  const saMid = Math.floor(nx / 2);
-
-  const axial = new Float32Array(nx * ny);
-  const coronal = new Float32Array(nx * nz);
-  const sagittal = new Float32Array(ny * nz);
-
-  for (let y = 0; y < ny; y++) {
-    for (let x = 0; x < nx; x++) {
-      axial[y * nx + x] = getVoxel(axMid * ny * nx + y * nx + x) * slope + inter;
-    }
-  }
-  for (let z = 0; z < nz; z++) {
-    for (let x = 0; x < nx; x++) {
-      coronal[z * nx + x] = getVoxel(z * ny * nx + coMid * nx + x) * slope + inter;
-    }
-  }
-  for (let z = 0; z < nz; z++) {
-    for (let y = 0; y < ny; y++) {
-      sagittal[z * ny + y] = getVoxel(z * ny * nx + y * nx + saMid) * slope + inter;
-    }
-  }
-
-  return { axial, coronal, sagittal };
+  const axial = extractSingleSlice(rawData, header, 'axial', Math.floor(header.nz / 2));
+  const coronal = extractSingleSlice(rawData, header, 'coronal', Math.floor(header.ny / 2));
+  const sagittal = extractSingleSlice(rawData, header, 'sagittal', Math.floor(header.nx / 2));
+  return axial && coronal && sagittal ? { axial, coronal, sagittal } : null;
 }
 
 export function extractSingleSlice(
@@ -396,70 +307,27 @@ export function extractSingleSlice(
   idx: number,
   timeIdx = 0,
 ): Float32Array | null {
-  const { nx, ny, nz, datatype, scl_slope, scl_inter, littleEndian, voxOffset } = header;
-  const bpv = Math.max(1, header.bitpix / 8);
-  const tOff = timepointByteOffset(header, timeIdx);
-  const dataStart = voxOffset + tOff;
-  const le = littleEndian;
-  const slope = scl_slope || 1;
-  const inter = scl_inter || 0;
+  const { nx, ny, nz, voxOffset } = header;
+  if (!['axial', 'coronal', 'sagittal'].includes(axis)) return null;
+  const limit = axis === 'axial' ? nz : axis === 'coronal' ? ny : nx;
+  if (!Number.isInteger(idx) || idx < 0 || idx >= limit) return null;
+  const bpv = header.bitpix / 8;
+  const start = voxOffset + timepointByteOffset(header, timeIdx);
+  if (start < 0 || start + nx * ny * nz * bpv > rawData.length) return null;
   const view = new DataView(rawData.buffer, rawData.byteOffset, rawData.byteLength);
-
-  function getVoxel(vidx: number): number {
-    const off = dataStart + vidx * bpv;
-    if (off + bpv > rawData.length) return 0;
-    switch (datatype) {
-      case 2:
-        return rawData[off];
-      case 4:
-        return view.getInt16(off, le);
-      case 8:
-        return view.getInt32(off, le);
-      case 16:
-        return view.getFloat32(off, le);
-      case 64:
-        return view.getFloat64(off, le);
-      case 256:
-        return (rawData[off] << 24) >> 24;
-      case 512:
-        return view.getUint16(off, le);
-      case 768:
-        return view.getUint32(off, le);
-      default:
-        return 0;
+  const width = axis === 'sagittal' ? ny : nx;
+  const height = axis === 'axial' ? ny : nz;
+  const first = axis === 'axial' ? idx * nx * ny : axis === 'coronal' ? idx * nx : idx;
+  const rowStep = axis === 'axial' ? nx : nx * ny;
+  const colStep = axis === 'sagittal' ? nx : 1;
+  const slice = new Float32Array(width * height);
+  for (let row = 0; row < height; row++) {
+    const base = first + row * rowStep;
+    for (let col = 0; col < width; col++) {
+      slice[row * width + col] = decodeVoxel(rawData, start + (base + col * colStep) * bpv, header, view);
     }
   }
-
-  if (axis === 'axial') {
-    if (idx < 0 || idx >= nz) return null;
-    const slice = new Float32Array(nx * ny);
-    const base = idx * ny * nx;
-    for (let i = 0; i < nx * ny; i++) {
-      slice[i] = getVoxel(base + i) * slope + inter;
-    }
-    return slice;
-  } else if (axis === 'coronal') {
-    if (idx < 0 || idx >= ny) return null;
-    const slice = new Float32Array(nx * nz);
-    for (let z = 0; z < nz; z++) {
-      const base = z * ny * nx + idx * nx;
-      for (let x = 0; x < nx; x++) {
-        slice[z * nx + x] = getVoxel(base + x) * slope + inter;
-      }
-    }
-    return slice;
-  } else if (axis === 'sagittal') {
-    if (idx < 0 || idx >= nx) return null;
-    const slice = new Float32Array(ny * nz);
-    for (let z = 0; z < nz; z++) {
-      const base = z * ny * nx;
-      for (let y = 0; y < ny; y++) {
-        slice[z * ny + y] = getVoxel(base + y * nx + idx) * slope + inter;
-      }
-    }
-    return slice;
-  }
-  return null;
+  return slice;
 }
 
 export function downsampleSlice(

@@ -170,7 +170,7 @@ test('payload: 4D int16 keeps every frame and compacts unaligned data', async ()
   assert.equal(view.getInt16(15 * 2, true), 16);
 });
 
-test('payload: Float64 4D is downcast across all timepoints', async () => {
+test('payload: Float64 4D keeps exact source precision across timepoints', async () => {
   await load();
   const raw = new Float64Array([1.5, 9.5]);
   const header = {
@@ -179,13 +179,13 @@ test('payload: Float64 4D is downcast across all timepoints', async () => {
   };
   const prepared = registry.prepareParsedPayload(header, new Uint8Array(raw.buffer));
   assert.equal(prepared.totalVoxels, 2);
-  assert.equal(prepared.voxelBytes, 8);
-  assert.equal(header.datatype, 16);
-  assert.equal(header.volumeBytes, 8);
+  assert.equal(prepared.voxelBytes, 16);
+  assert.equal(header.datatype, 64);
+  assert.equal(header.volumeBytes, 16);
   assert.equal(prepared.min, 1.5);
   assert.equal(prepared.max, 9.5);
   assert.deepEqual(
-    Array.from(new Float32Array(prepared.payload.buffer, prepared.payload.byteOffset, 2)),
+    Array.from(new Float64Array(prepared.payload.buffer, prepared.payload.byteOffset, 2)),
     [1.5, 9.5],
   );
 });
@@ -392,6 +392,50 @@ test('mha: TransformMatrix and Offset produce an RAS sform', async () => {
   assert.deepEqual(parsed.header.srow_z, [0, 0, 1, 3]);
 });
 
+test('mha: SimpleITK stores each voxel axis consecutively in TransformMatrix', async () => {
+  await load();
+  const file = tmp('rotated.mha');
+  const text = [
+    'ObjectType = Image',
+    'NDims = 3',
+    'TransformMatrix = 0 1 0 -1 0 0 0 0 1',
+    'Offset = 1 2 3',
+    'ElementSpacing = 1.5 2 3',
+    'DimSize = 3 2 2',
+    'ElementType = MET_FLOAT',
+    'ElementDataFile = LOCAL',
+    '',
+  ].join('\n');
+  fs.writeFileSync(file, Buffer.concat([Buffer.from(text), floatsLE(VALUES)]));
+
+  const { parsed } = await registry.parseVolumeFile(file, { memory: true });
+  assert.deepEqual(parsed.header.srow_x, [0, 2, 0, -1]);
+  assert.deepEqual(parsed.header.srow_y, [-1.5, 0, 0, -2]);
+  assert.deepEqual(parsed.header.srow_z, [0, 0, 3, 3]);
+});
+
+test('mha: both byte-order field names decode big-endian pixels', async () => {
+  await load();
+  for (const field of ['BinaryDataByteOrderMSB', 'ElementByteOrderMSB']) {
+    const file = tmp(field + '.mha');
+    const text = [
+      'ObjectType = Image',
+      'NDims = 3',
+      'BinaryData = True',
+      field + ' = True',
+      'DimSize = 3 1 1',
+      'ElementType = MET_USHORT',
+      'ElementDataFile = LOCAL',
+      '',
+    ].join('\n');
+    fs.writeFileSync(file, Buffer.concat([Buffer.from(text), Buffer.from([0, 1, 0, 2, 0, 3])]));
+    for (const memory of [true, false]) {
+      const { parsed } = await registry.parseVolumeFile(file, { memory });
+      assert.deepEqual(Array.from(readVoxels(parsed, Uint16Array, 3)), [1, 2, 3]);
+    }
+  }
+});
+
 test('mrc: int16 cryo-EM volume', async () => {
   await load();
   const file = tmp('vol.mrc');
@@ -448,6 +492,7 @@ function dicomFile({
   rows = 2, cols = 3, frames = 2, bits = 16, signed = true, ts = '1.2.840.10008.1.2.1',
   explicit = true, le = true, values = VALUES.map(v => Math.round(v)),
   iop = [1, 0, 0, 0, 1, 0], ipp = [10, 20, 30],
+  rescale, bitsStored, highBit = bitsStored - 1, functionalGroup, pixelVR = bits === 8 ? 'OB' : 'OW',
 } = {}) {
   const preamble = Buffer.alloc(132);
   Buffer.from('DICM').copy(preamble, 128);
@@ -489,12 +534,25 @@ function dicomFile({
       item(0xe0dd, 0),
     );
   }
+  if (bitsStored !== undefined) {
+    parts.push(
+      dicomElement(0x0028, 0x0101, 'US', dicomUS(bitsStored, le), o),
+      dicomElement(0x0028, 0x0102, 'US', dicomUS(highBit, le), o),
+    );
+  }
+  if (functionalGroup) parts.push(dicomElement(0x5200, functionalGroup, 'SQ', item(0xe000, 0), o));
+  if (rescale) {
+    parts.push(
+      dicomElement(0x0028, 0x1052, 'DS', dicomText(String(rescale.intercept)), o),
+      dicomElement(0x0028, 0x1053, 'DS', dicomText(String(rescale.slope)), o),
+    );
+  }
   const pixel = Buffer.alloc(values.length * (bits / 8));
   values.forEach((v, i) => {
     if (bits === 8) pixel.writeInt8(v, i);
     else if (le) pixel.writeInt16LE(v, i * 2); else pixel.writeInt16BE(v, i * 2);
   });
-  parts.push(dicomElement(0x7fe0, 0x0010, bits === 8 ? 'OB' : 'OW', pixel, o));
+  parts.push(dicomElement(0x7fe0, 0x0010, pixelVR, pixel, o));
   return Buffer.concat([preamble, meta, ...parts]);
 }
 
@@ -519,11 +577,26 @@ test('dicom: explicit LE parses in memory and streams from the original file', a
 
   const mem = (await registry.parseVolumeFile(file, { memory: true })).parsed;
   assertDicom(mem);
-  assert.ok(mem.header.voxOffset > 132);
+  assert.equal(mem.header.voxOffset, 0);
+  assert.equal(mem.rawData.byteLength, mem.header.volumeBytes);
 
   const streamed = (await registry.parseVolumeFile(file, { memory: false })).parsed;
   assert.equal(streamed.dataPath, file);
+  assert.ok(streamed.header.voxOffset > 132);
   assertDicom(streamed);
+});
+
+test('dicom: rescale uses slope (0028,1053) and intercept (0028,1052)', async () => {
+  await load();
+  const file = tmp('rescale.dcm');
+  const values = [0, 512, 1024];
+  fs.writeFileSync(file, dicomFile({ rows: 1, frames: 1, values, rescale: { slope: 2, intercept: -1024 } }));
+  for (const memory of [true, false]) {
+    const { parsed } = await registry.parseVolumeFile(file, { memory });
+    const { scl_slope, scl_inter } = parsed.header;
+    const scaled = Array.from(readVoxels(parsed, Int16Array, 3), (v) => v * scl_slope + scl_inter);
+    assert.deepEqual(scaled, [-1024, 0, 1024]);
+  }
 });
 
 test('dicom: implicit VR dataset', async () => {
@@ -543,6 +616,8 @@ test('dicom: IOP/IPP produce an RAS sform', async () => {
 
   const { parsed } = await registry.parseVolumeFile(file, { memory: true });
   assert.equal(parsed.header.sform_code, 1);
+  assert.equal(parsed.header.orientation, 'LPS');
+  assert.equal(parsed.header.xyzt_units, 2);
   assert.deepEqual(parsed.header.srow_x, [-2, 0, 0, -10]);
   assert.deepEqual(parsed.header.srow_y, [0, -1, 0, -20]);
   assert.deepEqual(parsed.header.srow_z, [0, 0, 1, 30]);
@@ -567,9 +642,27 @@ test('dicom: big-endian transfer syntax is swapped once', async () => {
   fs.rmSync(streamed.dataPath, { force: true });
 });
 
+test('dicom: 8-bit big-endian OW swaps whole words including padding while OB stays in order', async () => {
+  await load();
+  const base = { ts: '1.2.840.10008.1.2.2', le: false, rows: 1, cols: 3, frames: 1, bits: 8, signed: false };
+  for (const [pixelVR, values] of [['OW', [8, 7, 0, 9]], ['OB', [7, 8, 9, 0]]]) {
+    const file = tmp(pixelVR + '.dcm');
+    fs.writeFileSync(file, dicomFile({ ...base, pixelVR, values }));
+    for (const memory of [true, false]) {
+      const { parsed } = await registry.parseVolumeFile(file, { memory });
+      assert.deepEqual(Array.from(readVoxels(parsed, Uint8Array, 3)), [7, 8, 9]);
+    }
+  }
+  const file = tmp('short-word.dcm');
+  fs.writeFileSync(file, dicomFile({ ...base, pixelVR: 'OW', values: [8, 7, 9] }));
+  await assert.rejects(registry.parseVolumeFile(file, { memory: true }), /truncated DICOM pixel word/);
+});
+
 test('dicom: compressed transfer syntaxes are rejected with a clear message', async () => {
   await load();
   const file = tmp('compressed.dcm');
+  fs.writeFileSync(file, dicomFile({ ts: '1.2.3.4.5' }));
+  await assert.rejects(registry.parseVolumeFile(file, { memory: true }), /unsupported DICOM transfer syntax/);
   fs.writeFileSync(file, dicomFile({ ts: '1.2.840.10008.1.2.5' }));
   await assert.rejects(
     registry.parseVolumeFile(file, { memory: true }),
@@ -588,6 +681,9 @@ test('mrc: mapc/mapr/maps produce an axis-mapping sform', async () => {
   head.writeFloatLE(3, 40);
   head.writeFloatLE(2, 44);
   head.writeFloatLE(2, 48);
+  head.writeInt32LE(3, 28); // MX
+  head.writeInt32LE(2, 32); // MY
+  head.writeInt32LE(2, 36); // MZ
   head.writeInt32LE(2, 64); // columns → physical y
   head.writeInt32LE(1, 68); // rows → physical x
   head.writeInt32LE(3, 72);
@@ -612,21 +708,35 @@ test('mgh: ras_good_flag Mdc/Pxyz produce an sform', async () => {
   head.writeInt32BE(2, 12);
   head.writeInt32BE(1, 16);
   head.writeInt32BE(3, 20);
-  head.writeInt16BE(1, 28);       // ras_good_flag
-  head.writeFloatBE(1, 32);
-  head.writeFloatBE(1, 36);
-  head.writeFloatBE(1, 40);
-  [1, 0, 0, 0, 1, 0, 0, 0, 1].forEach((v, i) => head.writeFloatBE(v, 44 + i * 4));
-  head.writeFloatBE(1.5, 80);     // Pxyz_c = voxel-centre of the volume
-  head.writeFloatBE(1, 84);
-  head.writeFloatBE(1, 88);
+  head.writeInt16BE(1, 28); // ras_good_flag, immediately followed by delta
+  head.writeFloatBE(1.5, 30);
+  head.writeFloatBE(2, 34);
+  head.writeFloatBE(3, 38);
+  [1, 0, 0, 0, 1, 0, 0, 0, 1].forEach((v, i) => head.writeFloatBE(v, 42 + i * 4));
+  head.writeFloatBE(12.25, 78); // Pxyz_c = origin + Mdc * diag(delta) * dims / 2
+  head.writeFloatBE(-13, 82);
+  head.writeFloatBE(8, 86);
   fs.writeFileSync(file, Buffer.concat([head, floatsBE(VALUES)]));
 
   const { parsed } = await registry.parseVolumeFile(file, { memory: true });
   assert.equal(parsed.header.sform_code, 1);
-  assert.deepEqual(parsed.header.srow_x, [1, 0, 0, 0]);
-  assert.deepEqual(parsed.header.srow_y, [0, 1, 0, 0]);
-  assert.deepEqual(parsed.header.srow_z, [0, 0, 1, 0]);
+  assert.deepEqual(parsed.header.pixDims, [1.5, 2, 3]);
+  assert.deepEqual(parsed.header.srow_x, [1.5, 0, 0, 10]);
+  assert.deepEqual(parsed.header.srow_y, [0, 2, 0, -15]);
+  assert.deepEqual(parsed.header.srow_z, [0, 0, 3, 5]);
+});
+
+test('mgh: ignore geometry padding when ras_good_flag is unset', async () => {
+  await load();
+  const file = tmp('no-ras.mgh');
+  const head = Buffer.alloc(284);
+  [1, 3, 2, 2, 1, 3].forEach((v, i) => head.writeInt32BE(v, i * 4));
+  head.fill(0x42, 30);
+  fs.writeFileSync(file, Buffer.concat([head, floatsBE(VALUES)]));
+
+  const { parsed } = await registry.parseVolumeFile(file, { memory: true });
+  assert.equal(parsed.header.sform_code, 0);
+  assert.deepEqual(parsed.header.pixDims, [1, 1, 1]);
 });
 
 test('mgh / mgz: big-endian FreeSurfer volume is swapped to little-endian', async () => {
@@ -638,9 +748,6 @@ test('mgh / mgz: big-endian FreeSurfer volume is swapped to little-endian', asyn
   head.writeInt32BE(2, 12);         // depth
   head.writeInt32BE(1, 16);         // nframes
   head.writeInt32BE(3, 20);         // MRI_FLOAT
-  head.writeFloatBE(1, 32);
-  head.writeFloatBE(1, 36);
-  head.writeFloatBE(1, 40);
   const body = floatsBE(VALUES);
 
   const mgh = tmp('vol.mgh');
@@ -652,4 +759,181 @@ test('mgh / mgz: big-endian FreeSurfer volume is swapped to little-endian', asyn
   fs.writeFileSync(mgz, zlib.gzipSync(Buffer.concat([head, body])));
   const gzParsed = (await registry.parseVolumeFile(mgz, { memory: true })).parsed;
   assertVolume(gzParsed, { offset: 0 });
+});
+
+test('dicom: mask unused bits and sign-extend 12-bit pixels before slicing', async () => {
+  await load();
+  for (const le of [true, false]) {
+    for (const signed of [true, false]) {
+      const file = tmp(`stored-${le}-${signed}.dcm`);
+      const ts = le ? '1.2.840.10008.1.2.1' : '1.2.840.10008.1.2.2';
+      fs.writeFileSync(file, dicomFile({
+        rows: 1, frames: 1, bitsStored: 12, values: [0x800, 0xfff, 0x77ff], signed, le, ts,
+      }));
+      for (const memory of [true, false]) {
+        const { parsed } = await registry.parseVolumeFile(file, { memory });
+        const actual = Array.from(readVoxels(parsed, signed ? Int16Array : Uint16Array, 3));
+        assert.deepEqual(actual, signed ? [-2048, -1, 2047] : [2048, 4095, 2047]);
+        assert.equal(parsed.header.voxOffset, 0);
+      }
+    }
+  }
+});
+
+test('dicom: invalid layout, short frame count and functional groups fail explicitly', async () => {
+  await load();
+  const file = tmp('invalid-layout.dcm');
+  for (const [options, error] of [
+    [{ bitsStored: 12, highBit: 15 }, /HighBit/],
+    [{ frames: 3 }, /truncated DICOM pixel data/],
+    [{ functionalGroup: 0x9229 }, /Enhanced DICOM/],
+    [{ functionalGroup: 0x9230, explicit: false, ts: '1.2.840.10008.1.2' }, /Enhanced DICOM/],
+  ]) {
+    fs.writeFileSync(file, dicomFile(options));
+    await assert.rejects(registry.parseVolumeFile(file, { memory: false }), error);
+  }
+});
+
+test('nrrd: EOF-terminated detached header, line then byte skips, end-relative skips and gzip', async () => {
+  await load();
+  const hdr = 'NRRD0005\ntype: uchar\ndimension: 3\nsizes: 3 1 1\n';
+  const prefixed = Buffer.from([250, 251, 1, 2, 3]);
+  const nhdr = tmp('skipped.nhdr');
+  fs.writeFileSync(nhdr, hdr + 'encoding: raw\nline skip: 1\nbyte skip: 2\ndata file: skipped.raw\n');
+  fs.writeFileSync(tmp('skipped.raw'), Buffer.concat([Buffer.from('ignored\r\n'), prefixed]));
+  const attached = tmp('end.nrrd');
+  fs.writeFileSync(attached, Buffer.concat([Buffer.from(hdr + 'encoding: raw\nbyte skip: -1\n\n'), prefixed]));
+  const gz = tmp('skipped.nrrd');
+  fs.writeFileSync(gz, Buffer.concat([Buffer.from(hdr + 'encoding: gz\nbyteskip: 2\n\n'), zlib.gzipSync(prefixed)]));
+  for (const file of [nhdr, attached, gz]) {
+    for (const memory of [true, false]) {
+      const { parsed } = await registry.parseVolumeFile(file, { memory });
+      assert.equal(parsed.detached, file === nhdr);
+      assert.deepEqual(Array.from(readVoxels(parsed, Uint8Array, 3)), [1, 2, 3]);
+    }
+  }
+  fs.writeFileSync(nhdr, hdr + 'encoding: raw\ndata file: skipped.raw\nbyte skip: 13\n');
+  await assert.rejects(registry.parseVolumeFile(nhdr, { memory: false }), /truncated/);
+  fs.writeFileSync(attached, hdr + 'encoding: raw\n');
+  await assert.rejects(registry.parseVolumeFile(attached, { memory: true }), /unterminated/);
+});
+
+test('nrrd: separate a trailing time dimension from vector and non-spatial axes', async () => {
+  await load();
+  const file = tmp('kinds.nrrd');
+  const header = 'NRRD0005\ntype: uchar\ndimension: 4\nsizes: 2 1 1 2\nencoding: raw\nspace: LPS\n';
+  const axes = '(1,0,0) (0,2,0) (0,0,3)';
+  const write = fields => fs.writeFileSync(file, Buffer.concat([Buffer.from(header + fields + '\n\n'), Buffer.from([1, 2, 3, 4])]));
+  write('kinds: vector domain domain domain');
+  await assert.rejects(registry.parseVolumeFile(file, { memory: true }), /vector/);
+  write('space directions: none ' + axes);
+  await assert.rejects(registry.parseVolumeFile(file, { memory: false }), /spatial/);
+  write('kinds: domain domain domain time\nspace directions: ' + axes + ' none');
+  const { parsed } = await registry.parseVolumeFile(file, { memory: true });
+  assert.equal(parsed.header.nt, 2);
+  assert.equal(parsed.header.orientation, 'LPS');
+  assert.deepEqual(parsed.header.pixDims, [1, 2, 3]);
+  assert.deepEqual(Array.from(readVoxels(parsed, Uint8Array, 4)), [1, 2, 3, 4]);
+});
+
+test('nrrd: 4D directions preserve spatial and time steps without guessing anatomical axes', async () => {
+  await load();
+  const file = tmp('series.nrrd');
+  const data = zlib.gzipSync(Buffer.from([1, 2, 3, 4]));
+  function write(space, time = '(0,0,0,4)') {
+    const text = [
+      'NRRD0004', 'type: uchar', 'dimension: 4', space, 'sizes: 2 1 1 2',
+      'space directions: (0,1.5,0,0) (-2,0,0,0) (0,0,3,0) ' + time,
+      'space origin: (1,2,3,4)', 'encoding: gzip', 'kinds: domain domain domain domain',
+      'space units: "mm" "mm" "mm" "s"', '', '',
+    ].join('\n');
+    fs.writeFileSync(file, Buffer.concat([Buffer.from(text), data]));
+  }
+  write('space dimension: 4');
+  for (const memory of [true, false]) {
+    const { parsed } = await registry.parseVolumeFile(file, { memory });
+    assert.deepEqual(parsed.header.pixDims, [1.5, 2, 3]);
+    assert.equal(parsed.header.dt, 4);
+    assert.equal(parsed.header.xyzt_units, 10);
+    assert.equal(parsed.header.orientation, 'unknown');
+    assert.deepEqual(Array.from(readVoxels(parsed, Uint8Array, 4)), [1, 2, 3, 4]);
+  }
+  write('space: left-posterior-superior-time');
+  const { parsed: { header } } = await registry.parseVolumeFile(file, { memory: true });
+  assert.deepEqual(header.srow_x, [0, 2, 0, -1]);
+  assert.deepEqual(header.srow_y, [-1.5, 0, 0, -2]);
+  assert.deepEqual(header.srow_z, [0, 0, 3, 3]);
+  write('space dimension: 4', '(1,0,0,4)');
+  await assert.rejects(registry.parseVolumeFile(file, { memory: true }), /mixing space and time/);
+});
+
+test('metaimage: ASCII honors the declared datatype and rejects channel interleaving', async () => {
+  await load();
+  const file = tmp('ascii.mha');
+  const header = 'ObjectType = Image\nNDims = 3\nDimSize = 3 1 1\nBinaryData = False\nElementType = MET_USHORT\n';
+  const local = 'ElementDataFile = LOCAL\n';
+  fs.writeFileSync(file, header + local + '10 20 30\n');
+  for (const memory of [true, false]) {
+    const { parsed } = await registry.parseVolumeFile(file, { memory });
+    assert.equal(parsed.header.datatype, 512);
+    assert.deepEqual(Array.from(readVoxels(parsed, Uint16Array, 3)), [10, 20, 30]);
+  }
+  fs.writeFileSync(file, header + local + '10 -1 30\n');
+  await assert.rejects(registry.parseVolumeFile(file, { memory: true }), /datatype range/);
+  fs.writeFileSync(file, header + 'ElementNumberOfChannels = 2\n' + local + '1 11 2 12 3 13\n');
+  await assert.rejects(registry.parseVolumeFile(file, { memory: false }), /Multi-channel/);
+});
+
+test('mrc: cropped cell sampling follows the axis map and preserves the physical origin', async () => {
+  await load();
+  const file = tmp('subvolume.mrc');
+  const header = Buffer.alloc(1024);
+  [3, 2, 2, 1, 0, 0, 0, 6, 4, 4].forEach((v, i) => header.writeInt32BE(v, i * 4));
+  [4.5, 4, 6].forEach((v, i) => header.writeFloatBE(v, 40 + i * 4));
+  [2, 1, 3].forEach((v, i) => header.writeInt32BE(v, 64 + i * 4));
+  [12, 8, 3].forEach((v, i) => header.writeFloatBE(v, 196 + i * 4));
+  header.writeUInt16BE(0x1111, 212);
+  const pixels = Buffer.alloc(24);
+  pixels.writeInt16BE(-123, 0);
+  fs.writeFileSync(file, Buffer.concat([header, pixels]));
+  for (const memory of [true, false]) {
+    const { parsed } = await registry.parseVolumeFile(file, { memory });
+    assert.deepEqual(parsed.header.pixDims, [1, 0.75, 1.5]);
+    assert.deepEqual(parsed.header.srow_x, [0, 0.75, 0, 12]);
+    assert.deepEqual(parsed.header.srow_y, [1, 0, 0, 8]);
+    assert.deepEqual(parsed.header.srow_z, [0, 0, 1.5, 3]);
+    assert.equal(readVoxels(parsed, Int16Array, 12)[0], -123);
+  }
+});
+
+test('numpy: large integer labels survive publication, unsafe integers report an error', async () => {
+  await load();
+  const file = tmp('large-label.npy');
+  const values = Buffer.alloc(16);
+  values.writeBigInt64LE(16777217n);
+  values.writeBigInt64LE(-16777219n, 8);
+  fs.writeFileSync(file, npyFile({ descr: '<i8', shape: [2], values }));
+  const { parsed } = await registry.parseVolumeFile(file, { memory: true });
+  const { payload } = registry.prepareParsedPayload(parsed.header, parsed.rawData);
+  assert.equal(parsed.header.datatype, 64);
+  assert.deepEqual(Array.from(new Float64Array(payload.buffer, payload.byteOffset, 2)), [16777217, -16777219]);
+  values.writeBigUInt64BE(9007199254740993n);
+  fs.writeFileSync(file, npyFile({ descr: '>u8', shape: [2], values }));
+  await assert.rejects(registry.parseVolumeFile(file, { memory: false }), /exact display range/);
+});
+
+test('npz: skip scalar metadata and select an image ahead of a 1D array', async () => {
+  await load();
+  const { zipSync } = require('fflate');
+  const file = tmp('checkpoint.npz');
+  fs.writeFileSync(file, zipSync({
+    'epoch.npy': npyFile({ shape: [], values: floatsLE([5]) }),
+    'weights.npy': npyFile({ shape: [12], values: floatsLE(VALUES) }),
+    'vol.npy': npyFile({ shape: [2, 2, 3], values: floatsLE(VALUES) }),
+  }));
+  for (const memory of [true, false]) {
+    const { parsed } = await registry.parseVolumeFile(file, { memory });
+    assertVolume(parsed);
+    assert.match(parsed.header.descrip, /^vol\.npy/);
+  }
 });

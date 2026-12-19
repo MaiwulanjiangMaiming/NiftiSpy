@@ -1,11 +1,10 @@
+import { localFilePath } from './types';
 import * as http from 'http';
-import type { VolumeCache } from '../VolumeCache';
 import { compressResponse, streamingGunzipPreviewVolume } from '../io/compression';
 import { extractStridedVolumeFromIndex, type GzipScanSession } from '../io/gzipScan';
-import { readHttpPartial, readLocalFilePartial } from '../io/fileReader';
+import { readHttpPartial, readLocalFilePartial, waitForRead } from '../io/fileReader';
 import type { NiiHeader } from '../nifti/headerParser';
 import { errorMessage, isAbortError } from '../errors';
-import type { CachedVolume } from '../VolumeCache';
 import type { FileEntry } from './types';
 
 /** Proxy services the preview-volume handler needs. */
@@ -13,7 +12,6 @@ export interface PreviewHost {
   ensureGzipScan(entry: FileEntry): GzipScanSession | null;
   parseEntryHeader(entry: FileEntry, bytes: Uint8Array): NiiHeader | null;
   loadFileData(entry: FileEntry, signal?: AbortSignal): Promise<{ rawData: Uint8Array; header: NiiHeader | null }>;
-  readonly volumeCache: VolumeCache | null;
 }
 
 export function sendPreviewVolumeBuffer(
@@ -83,10 +81,14 @@ export async function handlePreviewVolume(
   req: http.IncomingMessage,
   host: PreviewHost,
 ): Promise<void> {
+  const ac = new AbortController();
+  res.once('close', () => {
+    if (!res.writableEnded) ac.abort();
+  });
   try {
-    const fsPath = entry.uri.fsPath;
+    const fsPath = localFilePath(entry.uri);
     const uriStr = entry.uri.toString();
-    const isGzip = fsPath ? fsPath.endsWith('.gz') : uriStr.endsWith('.gz');
+    const isGzip = /\.gz(?:$|[?#])/i.test(fsPath || uriStr);
 
     // A larger factor reduces conversion and transport, not the gzip inflate span.
     const f = isGzip
@@ -98,14 +100,10 @@ export async function handlePreviewVolume(
     if (isGzip) {
       const isHttpRemote = entry.uri.scheme === 'http' || entry.uri.scheme === 'https';
       if (fsPath || isHttpRemote) {
-        const ac = new AbortController();
-        req.on('close', () => {
-          if (!res.writableEnded) ac.abort();
-        });
         try {
           if (fsPath) {
             const session = host.ensureGzipScan(entry);
-            const index = entry.gzipIndex || (session ? await session.done : null);
+            const index = entry.gzipIndex || (session ? await waitForRead(session.done, ac.signal) : null);
             const lod = session?.lod;
             if (lod && f >= lod.factor && f % lod.factor === 0) {
               const coarse = coarsenLod(lod, f);
@@ -219,10 +217,10 @@ export async function handlePreviewVolume(
       if (fsPath) {
         headerBytes = await readLocalFilePartial(fsPath, 0, 543);
       } else if (entry.uri.scheme === 'http' || entry.uri.scheme === 'https') {
-        headerBytes = await readHttpPartial(uriStr, 0, 543);
+        headerBytes = await readHttpPartial(uriStr, 0, 543, ac.signal);
       } else {
         // Other remote (vscode-remote://): must load full data to parse header
-        const { header } = await host.loadFileData(entry);
+        const { header } = await host.loadFileData(entry, ac.signal);
         if (header) entry.headerCache = header;
         headerBytes = new Uint8Array(0);
       }
@@ -257,20 +255,9 @@ export async function handlePreviewVolume(
     // For non-HTTP remote (vscode-remote://) without cached data, load full
     // data once and then subsample from memory.
     if (!isLocal && !isHttpRemote && !entry.dataCache) {
-      await host.loadFileData(entry);
+      await host.loadFileData(entry, ac.signal);
     }
-    const cachedData = !isLocal && !isHttpRemote ? entry.dataCache : null;
-
-    // If the full volume is already in the proxy-side VolumeCache (e.g. the
-    // user viewed this file before and it hasn't been evicted), subsample
-    // directly from the cached decoded voxel data.  This avoids 16 fresh
-    // HTTP Range requests and DataView decoding — pure memory copy, ~100x
-    // faster for a cached remote file.
-    let cachedVolume: { voxelData: CachedVolume['voxelData']; min: number; max: number } | null = null;
-    if (isHttpRemote && host.volumeCache) {
-      const cv = host.volumeCache.get(uriStr);
-      if (cv) cachedVolume = { voxelData: cv.voxelData, min: cv.min, max: cv.max };
-    }
+    const cachedData = entry.dataCache;
 
     // ── Fetch each source z-slice and extract every f-th voxel ──
     // Bounded concurrency: 16 parallel range requests. For a 256³ volume
@@ -279,26 +266,10 @@ export async function handlePreviewVolume(
     const sliceByteSize = nx * ny * bpv;
 
     const fetchAndExtractSlice = async (outZ: number): Promise<void> => {
+      ac.signal.throwIfAborted();
       const srcZ = outZ * f;
       const outSliceBase = outZ * outNy * outNx;
 
-      // ── Fast path: subsample from cached decoded volume data ──
-      // VolumeCache stores voxels as a typed array with slope/inter already
-      // applied, so we can index directly without DataView decoding.
-      if (cachedVolume) {
-        const vd = cachedVolume.voxelData;
-        for (let outY = 0; outY < outNy; outY++) {
-          const srcY = outY * f;
-          const srcRowBase = srcZ * ny * nx + srcY * nx;
-          const outRowBase = outSliceBase + outY * outNx;
-          for (let outX = 0; outX < outNx; outX++) {
-            output[outRowBase + outX] = vd[srcRowBase + outX * f];
-          }
-        }
-        return;
-      }
-
-      // ── Slow path: fetch raw bytes and decode via DataView ──
       const sliceStart = voxOffset + srcZ * nx * ny * bpv;
       const sliceEnd = sliceStart + sliceByteSize; // exclusive
 
@@ -306,9 +277,9 @@ export async function handlePreviewVolume(
       if (cachedData) {
         sliceBytes = cachedData.subarray(sliceStart, sliceEnd);
       } else if (isLocal) {
-        sliceBytes = await readLocalFilePartial(fsPath!, sliceStart, sliceEnd - 1);
+        sliceBytes = await readLocalFilePartial(localFilePath(entry.dataUri || entry.uri), sliceStart, sliceEnd - 1);
       } else {
-        sliceBytes = await readHttpPartial(uriStr, sliceStart, sliceEnd - 1);
+        sliceBytes = await readHttpPartial(uriStr, sliceStart, sliceEnd - 1, ac.signal);
       }
 
       const view = new DataView(sliceBytes.buffer, sliceBytes.byteOffset, sliceBytes.byteLength);

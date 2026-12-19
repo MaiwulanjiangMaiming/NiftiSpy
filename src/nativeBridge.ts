@@ -228,8 +228,12 @@ function loadBindings(): NativeBindings | null {
   return cachedBindings;
 }
 
+let accelerationPolicy: 'off' | 'auto' | 'force' = 'auto';
+export function setNativeAccelerationPolicy(policy: 'off' | 'auto' | 'force'): void {
+  accelerationPolicy = policy;
+}
 export function getNativeBindings(): NativeBindings | null {
-  return loadBindings();
+  return accelerationPolicy === 'off' ? null : loadBindings();
 }
 
 // ── Fallback implementations (pure JS) when native module is unavailable ──

@@ -15,6 +15,8 @@ export interface ParsedVolume {
    * buffer. Mutually exclusive with `dataPath`.
    */
   rawData?: Uint8Array;
+  /** The header's file version alone is insufficient for a detached data file. */
+  detached?: boolean;
   /**
    * File that already contains the voxel bytes at `header.voxOffset`.
    * Used by Remote-SSH slice mode so slices are read on the remote disk

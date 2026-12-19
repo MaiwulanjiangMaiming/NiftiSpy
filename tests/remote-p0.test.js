@@ -257,7 +257,7 @@ test('persistent slice frames retain exact dimensions and reject mixed factors/t
 test('late orthogonal previews cannot override scrolling, file identity or full-volume completion', () => {
   const planes = new Float32Array([1, 2, 3, 4]), updated = [];
   const context = sourceRuntime('webview/viewer.ts', ['applyRemoteOrthoPreview'], {
-    volumeData: null, fullVolumeLoaded: false, fileUrl: 'current', remotePreviewToken: 'v1', lastScrollTime: 0, remotePreviewStartedAt: 100,
+    volumeData: null, fullVolumeLoaded: false, fileUrl: 'current', remotePreviewToken: 'v1', timeIdx: 0, interactiveAxes: new Set(),
     header: { nx: 2, ny: 2, nz: 2 }, toFloat32Array: a => a,
     setCurrentSlice: (axis, data) => { updated.push(axis); context.currentSlices[axis] = { data }; },
     sliceIdx: { axial: 0, coronal: 0, sagittal: 0 }, globalMin: 0, globalMax: 1,
@@ -266,8 +266,11 @@ test('late orthogonal previews cannot override scrolling, file identity or full-
   const msg = { url: 'current', validationToken: 'v1', sliceIdx: { axial: 1, coronal: 1, sagittal: 1 }, axialSlice: planes, coronalSlice: planes, sagittalSlice: planes, globalMin: 1, globalMax: 4 };
   context.applyRemoteOrthoPreview({ ...msg, url: 'other' }); assert.equal(updated.length, 0);
   context.applyRemoteOrthoPreview({ ...msg, validationToken: 'old' }); assert.equal(updated.length, 0);
-  context.lastScrollTime = 101; context.applyRemoteOrthoPreview(msg); assert.equal(updated.length, 0);
-  context.lastScrollTime = 0; context.applyRemoteOrthoPreview(msg); assert.equal(updated.length, 3); assert.equal(context.sliceIdx.axial, 1);
+  context.interactiveAxes.add('axial');context.applyRemoteOrthoPreview(msg);
+  assert.deepEqual(updated,['coronal','sagittal']);assert.equal(context.sliceIdx.axial,0);
+  updated.length=0;context.interactiveAxes.clear();
+  context.timeIdx=1;context.applyRemoteOrthoPreview(msg);assert.equal(updated.length,0);
+  context.timeIdx=0;context.applyRemoteOrthoPreview(msg);assert.equal(updated.length,3); assert.equal(context.sliceIdx.axial, 1);
   context.volumeData = planes; context.fullVolumeLoaded = true; context.applyRemoteOrthoPreview(msg); assert.equal(updated.length, 3);
 });
 
@@ -329,12 +332,12 @@ test('actual worker restores dimensioned frames and tolerates unavailable Indexe
 test('one cancelled consumer does not abort another consumer of the shared disk build', async t => {
   const p = await productionRuntime(), f = setup(t, fixture({ nx: 64, ny: 64, nz: 64 }));
   const ac = new AbortController();
-  const first = p.unpackGzipToCache(f.gz, { directory: f.cache, signal: ac.signal, onChunk: () => ac.abort() });
-  // Let the first caller win the job-creation race so its onChunk is wired
-  // into the shared build; otherwise the second caller can create the build
-  // without the abort hook and the first promise fulfills.
-  await new Promise(resolve => setImmediate(resolve));
-  const second = p.unpackGzipToCache(f.gz, { directory: f.cache });
+  // Either identity lookup can finish first. Attach the same cancellation
+  // hook to both callers so the shared build always has it.
+  const other = new AbortController();
+  const options = { directory: f.cache, onChunk: () => ac.abort() };
+  const first = p.unpackGzipToCache(f.gz, { ...options, signal: ac.signal });
+  const second = p.unpackGzipToCache(f.gz, { ...options, signal: other.signal });
   const [cancelled, completed] = await Promise.allSettled([first, second]);
   assert.equal(cancelled.status, 'rejected'); assert.equal(cancelled.reason.name, 'AbortError');
   assert.equal(completed.status, 'fulfilled'); assert.ok(completed.value);

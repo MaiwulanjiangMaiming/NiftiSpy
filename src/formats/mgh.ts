@@ -40,18 +40,19 @@ export const mghFormat: VolumeFormat = {
       nz = depth,
       nt = Math.max(1, nframes);
 
-    const dx = Math.abs(view.getFloat32(32, false)) || 1;
-    const dy = Math.abs(view.getFloat32(36, false)) || 1;
-    const dz = Math.abs(view.getFloat32(40, false)) || 1;
+    // The geometry block follows the 16-bit flag without alignment padding.
     const rasGood = view.getInt16(28, false) === 1;
+    const dx = rasGood ? Math.abs(view.getFloat32(30, false)) || 1 : 1;
+    const dy = rasGood ? Math.abs(view.getFloat32(34, false)) || 1 : 1;
+    const dz = rasGood ? Math.abs(view.getFloat32(38, false)) || 1 : 1;
     let sform: number[][] | undefined;
     if (rasGood) {
       const mdc = [
-        [view.getFloat32(44, false), view.getFloat32(48, false), view.getFloat32(52, false)],
-        [view.getFloat32(56, false), view.getFloat32(60, false), view.getFloat32(64, false)],
-        [view.getFloat32(68, false), view.getFloat32(72, false), view.getFloat32(76, false)],
+        [view.getFloat32(42, false), view.getFloat32(46, false), view.getFloat32(50, false)],
+        [view.getFloat32(54, false), view.getFloat32(58, false), view.getFloat32(62, false)],
+        [view.getFloat32(66, false), view.getFloat32(70, false), view.getFloat32(74, false)],
       ];
-      const pxyz = [view.getFloat32(80, false), view.getFloat32(84, false), view.getFloat32(88, false)];
+      const pxyz = [view.getFloat32(78, false), view.getFloat32(82, false), view.getFloat32(86, false)];
       const zoom = [dx, dy, dz];
       const a: number[][] = [0, 1, 2].map((r) => [0, 1, 2].map((c) => mdc[c][r] * zoom[c]));
       const origin = [0, 1, 2].map((r) => pxyz[r] - (a[r][0] * (nx / 2) + a[r][1] * (ny / 2) + a[r][2] * (nz / 2)));
@@ -76,7 +77,7 @@ export const mghFormat: VolumeFormat = {
       voxOffset: 0,
       sform,
       descrip: `FreeSurfer ${isGzip ? 'MGZ' : 'MGH'} type ${type}`,
-      orientation: 'RAS',
+      units: 2, // millimetres
     });
     if (opts.memory) return { header, rawData: little };
     const stamp = await fileStamp([filePath]);

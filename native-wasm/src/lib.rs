@@ -302,62 +302,34 @@ fn extract_slice_simd_f32(data: &[u8], header: &Header, axis_byte_offset: usize,
     out
 }
 
-// ── SIMD batch window/level ────────────────────────────────────────────
-// Processes 4 f32 values at once using SIMD intrinsics
-
-fn apply_window_level_simd(data: &[f32], window_level: f64, window_width: f64, global_min: f64, global_max: f64) -> Vec<u8> {
-    let n = data.len();
-    let mut out = vec![0u8; n];
-    let lo = window_level - window_width * 0.5;
-    let range = window_width;
-    let data_range = global_max - global_min;
-    if data_range == 0.0 || range == 0.0 {
-        return out;
-    }
-
-    // Process 4 elements at a time for SIMD auto-vectorization
-    let lo_f32 = lo as f32;
-    let range_f32 = range as f32;
-    let data_range_f32 = data_range as f32;
-    let global_min_f32 = global_min as f32;
-
+// Match the JS painter exactly. Its first argument is the normalized
+// window's lower edge, not the center. Keep all arithmetic in f64 through
+// byte conversion, including partial vectors and narrow windows.
+fn apply_window_level_simd(data: &[f32], lo: f64, width: f64, min: f64, max: f64) -> Vec<u8> {
+    let range = if width == 0.0 || width.is_nan() { 1.0 } else { width };
+    let span = max - min;
+    let span = if span == 0.0 || span.is_nan() { 1.0 } else { span };
+    let mut out = vec![0u8; data.len()];
     let mut i = 0;
-    while i + 4 <= n {
-        // Load 4 values — compiler uses SIMD v128.load
-        let v0 = data[i];
-        let v1 = data[i + 1];
-        let v2 = data[i + 2];
-        let v3 = data[i + 3];
-
-        // Normalize — compiler uses SIMD f32x4.div
-        let n0 = (v0 - global_min_f32) / data_range_f32;
-        let n1 = (v1 - global_min_f32) / data_range_f32;
-        let n2 = (v2 - global_min_f32) / data_range_f32;
-        let n3 = (v3 - global_min_f32) / data_range_f32;
-
-        // Apply window — compiler uses SIMD f32x4.sub, f32x4.div
-        let t0 = ((n0 - lo_f32) / range_f32).clamp(0.0, 1.0);
-        let t1 = ((n1 - lo_f32) / range_f32).clamp(0.0, 1.0);
-        let t2 = ((n2 - lo_f32) / range_f32).clamp(0.0, 1.0);
-        let t3 = ((n3 - lo_f32) / range_f32).clamp(0.0, 1.0);
-
-        // Convert to u8
-        out[i]     = (t0 * 255.0 + 0.5) as u8;
-        out[i + 1] = (t1 * 255.0 + 0.5) as u8;
-        out[i + 2] = (t2 * 255.0 + 0.5) as u8;
-        out[i + 3] = (t3 * 255.0 + 0.5) as u8;
-
-        i += 4;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use std::arch::wasm32::*;
+        while i + 2 <= data.len() {
+            let v = f64x2(data[i] as f64, data[i + 1] as f64);
+            let norm = f64x2_div(f64x2_sub(v, f64x2_splat(min)), f64x2_splat(span));
+            let t = f64x2_div(f64x2_sub(norm, f64x2_splat(lo)), f64x2_splat(range));
+            let bytes = f64x2_add(f64x2_mul(t, f64x2_splat(255.0)), f64x2_splat(0.5));
+            // Rust float-to-u8 casts saturate and map NaN to 0.
+            out[i] = f64x2_extract_lane::<0>(bytes) as u8;
+            out[i + 1] = f64x2_extract_lane::<1>(bytes) as u8;
+            i += 2;
+        }
     }
-
-    // Remaining elements
-    while i < n {
-        let norm = (data[i] as f64 - global_min) / data_range;
-        let t = ((norm - lo) / range).clamp(0.0, 1.0);
-        out[i] = (t * 255.0 + 0.5) as u8;
+    while i < data.len() {
+        let norm = (data[i] as f64 - min) / span;
+        out[i] = (((norm - lo) / range) * 255.0 + 0.5) as u8;
         i += 1;
     }
-
     out
 }
 
@@ -466,12 +438,12 @@ fn extract_slice_impl(data: &[u8], header: &Header, axis: Axis, index: usize) ->
 // WASM exports — exposed to JavaScript via wasm-bindgen
 // ════════════════════════════════════════════════════════════════════════
 
-#[wasm_bindgen]
+#[cfg_attr(not(feature = "window-only"), wasm_bindgen)]
 pub fn wasm_parse_header(data: &[u8]) -> Option<String> {
     parse_header_impl(data).and_then(|h| serde_json::to_string(&h).ok())
 }
 
-#[wasm_bindgen]
+#[cfg_attr(not(feature = "window-only"), wasm_bindgen)]
 pub fn wasm_extract_slice(data: &[u8], header_json: &str, axis: &str, index: usize) -> Option<Vec<u8>> {
     let header: Header = serde_json::from_str(header_json).ok()?;
     let axis_enum = match axis {
@@ -489,7 +461,7 @@ pub fn wasm_extract_slice(data: &[u8], header_json: &str, axis: &str, index: usi
     Some(out)
 }
 
-#[wasm_bindgen]
+#[cfg_attr(not(feature = "window-only"), wasm_bindgen)]
 pub fn wasm_extract_preview(data: &[u8]) -> Option<String> {
     let header = parse_header_impl(data)?;
     let axial_idx = header.nz / 2;
@@ -536,11 +508,11 @@ pub fn wasm_extract_preview(data: &[u8]) -> Option<String> {
 }
 
 #[wasm_bindgen]
-pub fn wasm_apply_window_level(data: &[f32], window_level: f64, window_width: f64, global_min: f64, global_max: f64) -> Vec<u8> {
-    apply_window_level_simd(data, window_level, window_width, global_min, global_max)
+pub fn wasm_apply_window_level(data: &[f32], window_low: f64, window_width: f64, global_min: f64, global_max: f64) -> Vec<u8> {
+    apply_window_level_simd(data, window_low, window_width, global_min, global_max)
 }
 
-#[wasm_bindgen]
+#[cfg_attr(not(feature = "window-only"), wasm_bindgen)]
 pub fn wasm_resample_slice(data: &[f32], src_width: usize, src_height: usize, dst_width: usize, dst_height: usize) -> Vec<u8> {
     let out = resample_slice_simd(data, src_width, src_height, dst_width, dst_height);
     let mut bytes = Vec::with_capacity(out.len() * 4);
@@ -550,7 +522,7 @@ pub fn wasm_resample_slice(data: &[f32], src_width: usize, src_height: usize, ds
     bytes
 }
 
-#[wasm_bindgen]
+#[cfg_attr(not(feature = "window-only"), wasm_bindgen)]
 pub fn wasm_get_volume_stats(data: &[u8], header_json: &str) -> Option<String> {
     let header: Header = serde_json::from_str(header_json).ok()?;
     let n = header.totalVoxels3D;
@@ -616,7 +588,6 @@ pub fn wasm_get_volume_stats(data: &[u8], header_json: &str) -> Option<String> {
 pub fn wasm_has_simd() -> bool {
     // This function returns true if the WASM module was compiled with SIMD support.
     // The browser must support WASM SIMD (V8, SpiderMonkey, JavaScriptCore all do since 2021).
-    // When compiled with `wasm-pack --target web -O`, Rust auto-enables SIMD128.
     #[cfg(target_feature = "simd128")]
     { true }
     #[cfg(not(target_feature = "simd128"))]

@@ -30,6 +30,7 @@ async function loadProduction() {
         export * from './src/LocalFileProxy';
         export * from './src/proxy/hostRelay';
         export * from './src/proxy/previewTransport';
+        export { encodePreviewBinary } from './src/nifti/previewEncoder';
         export * from './src/nifti/sliceExtractor';
         export * from './src/nifti/headerParser';
         export { benchConfig } from 'vscode';
@@ -138,7 +139,7 @@ async function measureTransport(prod, proxy, entryUrl, axis, index, factor) {
 }
 
 function projection(label, bytes, rttMs = RTT_MS, mbps = MBPS) {
-  const transferMs = (bytes * 8) / (mbps * 1024 * 1024) * 1000;
+  const transferMs = (bytes * 8) / (mbps * 1_000_000) * 1000;
   return { label, bytes, transferMs: +transferMs.toFixed(1), totalMs: +(rttMs + transferMs).toFixed(1) };
 }
 
@@ -187,21 +188,20 @@ async function main() {
     const axial = prod.extractSingleSlice(new Uint8Array(fs.readFileSync(fixture.nii)), header, 'axial', center);
     const coronal = prod.extractSingleSlice(new Uint8Array(fs.readFileSync(fixture.nii)), header, 'coronal', Math.floor(NY / 2));
     const sagittal = prod.extractSingleSlice(new Uint8Array(fs.readFileSync(fixture.nii)), header, 'sagittal', Math.floor(NX / 2));
+    const planes = { axial, coronal, sagittal };
+    const sliceIdx = { axial: center, coronal: Math.floor(NY / 2), sagittal: Math.floor(NX / 2) };
     const previewTimes = [];
     let previewFrame;
     for (let i = 0; i < 5; i++) {
       const t = performance.now();
-      previewFrame = await prod.encodePreviewFrame(header, { axial, coronal, sagittal }, 0, 3000, {
-        axial: center,
-        coronal: Math.floor(NY / 2),
-        sagittal: Math.floor(NX / 2),
-      });
+      previewFrame = await prod.encodePreviewFrame(header, planes, 0, 3000, sliceIdx);
       previewTimes.push(performance.now() - t);
     }
     previewTimes.sort((a, b) => a - b);
-    const rawPreviewBytes = 4 * (axial.byteLength + coronal.byteLength + sagittal.byteLength) + 512;
+    const rawPreviewBytes = prod.encodePreviewBinary(header, planes, 0, 3000, sliceIdx).byteLength;
     result.preview = {
-      rawFloat32Bytes: rawPreviewBytes,
+      rawFloat32Bytes: axial.byteLength + coronal.byteLength + sagittal.byteLength,
+      uncompressedFrameBytes: rawPreviewBytes,
       frameBytes: previewFrame.frame.byteLength,
       gzip: previewFrame.gzip,
       medianEncodeMs: +previewTimes[Math.floor(previewTimes.length / 2)].toFixed(1),
@@ -210,7 +210,7 @@ async function main() {
 
     const base = result.transport.find((row) => row.source === 'nii.gz' && row.factor === 1);
     const raw = result.transport.find((row) => row.source === 'nii.gz' && row.factor === 2);
-    const transferMs = (bytes) => (bytes * 8) / (MBPS * 1024 * 1024) * 1000;
+    const transferMs = (bytes) => (bytes * 8) / (MBPS * 1_000_000) * 1000;
     const steady = (label, bytes, window = 2) => {
       const perPlane = transferMs(bytes);
       return {
@@ -233,7 +233,7 @@ async function main() {
       factor2: steady('f2', raw.rawGzipBytes).totalMs,
     };
     result.previewProjection = {
-      v1Float32: projection('preview v1', rawPreviewBytes),
+      uncompressedFrame: projection('binary frame', rawPreviewBytes),
       v2GzipFrame: projection('preview v2', previewFrame.frame.byteLength),
       encodeMs: result.preview.medianEncodeMs,
     };
@@ -251,19 +251,19 @@ async function main() {
   for (const row of result.transport) {
     console.log(
       `  ${row.source.padEnd(6)} factor=${String(row.factor).padEnd(2)} ${row.width}x${row.height}  ` +
-        `f32=${(row.f32Bytes / 1024).toFixed(0)}KB  raw=${(row.rawBytes / 1024).toFixed(0)}KB  ` +
-        `raw+gz=${(row.rawGzipBytes / 1024).toFixed(0)}KB  host=${row.hostMedianMs}ms`,
+        `f32=${(row.f32Bytes / 1024).toFixed(0)} KiB  raw=${(row.rawBytes / 1024).toFixed(0)} KiB  ` +
+        `raw+gz=${(row.rawGzipBytes / 1024).toFixed(0)} KiB  host=${row.hostMedianMs}ms`,
     );
   }
   console.log('\nProjected per-slice latency (RTT + wire transfer):');
   console.log('  (prefetch 2 = steady-state with two planes kept in flight; first step still pays full latency)');
   for (const row of result.projections) {
-    console.log(`  ${row.label.padEnd(30)} ${String(row.totalMs).padStart(7)} ms  (${(row.bytes / 1024).toFixed(0)} KB)`);
+    console.log(`  ${row.label.padEnd(30)} ${String(row.totalMs).padStart(7)} ms  (${(row.bytes / 1024).toFixed(0)} KiB)`);
   }
   console.log('\nFirst-preview payload:');
   console.log(
-    `  v1 Float32 planes ${(previewSummary.rawFloat32Bytes / 1024).toFixed(0)}KB → v2 gzip frame ` +
-      `${(previewSummary.frameBytes / 1024).toFixed(0)}KB  (encode ${previewSummary.medianEncodeMs}ms)`,
+    `  binary frame ${(previewSummary.uncompressedFrameBytes / 1024).toFixed(0)} KiB → v2 gzip frame ` +
+      `${(previewSummary.frameBytes / 1024).toFixed(0)} KiB  (encode ${previewSummary.medianEncodeMs}ms)`,
   );
   console.log(`\nReport: ${report}`);
 }

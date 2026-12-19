@@ -1,3 +1,4 @@
+import * as path from 'path';
 import { CHUNK_SIZE, type ChunkKey, type VolumeInfo } from './chunkCache';
 import { VolumeProvider } from './volumeProvider';
 
@@ -9,7 +10,7 @@ export interface ZarrMetadata {
   zarr_format: number;
   shape: number[];
   chunks: number[];
-  dtype: string;
+  dtype: string | unknown[];
   compressor: {
     id: string;
     [key: string]: unknown;
@@ -28,20 +29,61 @@ export class ZarrVolumeProvider extends VolumeProvider {
 
   constructor(basePath: string) {
     super();
-    this.basePath = basePath;
+    // Explorer opens files, so allow an array's .zarray at any depth as
+    // well as an array directory supplied by callers of the provider.
+    this.basePath = path.basename(basePath) === '.zarray' ? path.dirname(basePath) : basePath;
     this.isHttp = basePath.startsWith('http://') || basePath.startsWith('https://');
+  }
+
+  /** The viewer's fixed 64³ cache tiles are unrelated to the storage grid.
+   * Inspect the full metadata directly, retaining every axis and native dtype.
+   */
+  async getMetadata(): Promise<ZarrMetadata> {
+    if (this.zarrMeta) return this.zarrMeta;
+    const text = await this.readTextFile('.zarray');
+    if (!text) throw new Error('Failed to read .zarray metadata');
+    const meta = JSON.parse(text) as ZarrMetadata;
+    if (meta?.zarr_format !== 2) throw new Error(`Unsupported Zarr format: ${meta?.zarr_format}`);
+    if (
+      !Array.isArray(meta.shape) ||
+      !Array.isArray(meta.chunks) ||
+      meta.shape.length !== meta.chunks.length ||
+      !meta.shape.every((v) => Number.isSafeInteger(v) && v >= 0) ||
+      !meta.chunks.every((v) => Number.isSafeInteger(v) && v > 0)
+    ) {
+      throw new Error('Invalid Zarr shape or chunks');
+    }
+    if (
+      (typeof meta.dtype !== 'string' && !Array.isArray(meta.dtype)) ||
+      (meta.order !== 'C' && meta.order !== 'F') ||
+      (meta.compressor !== null && typeof meta.compressor?.id !== 'string')
+    ) {
+      throw new Error('Invalid Zarr dtype, order or compressor');
+    }
+    this.zarrMeta = meta;
+    return meta;
+  }
+
+  async describeMetadata(): Promise<string> {
+    const { shape, chunks, order, dtype, compressor } = await this.getMetadata();
+    const grid = shape.map((v, i) => (BigInt(v) + BigInt(chunks[i]) - 1n) / BigInt(chunks[i]));
+    const count = grid.reduce((total, n) => total * n, 1n);
+    return [
+      `Zarr v2 dataset: shape [${shape.join(', ')}]`,
+      `chunks [${chunks.join(', ')}]`,
+      `grid [${grid.join(', ')}]`,
+      `${count} logical chunks`,
+      `dtype ${typeof dtype === 'string' ? dtype : JSON.stringify(dtype)}`,
+      `order ${order}`,
+      `compressor ${compressor?.id ?? 'none'}`,
+    ].join(' · ');
   }
 
   async getInfo(): Promise<VolumeInfo> {
     if (this.info) return this.info;
-
-    // Read .zarray metadata
-    const metaText = await this.readTextFile('.zarray');
-    if (!metaText) throw new Error('Failed to read .zarray metadata');
-    this.zarrMeta = JSON.parse(metaText) as ZarrMetadata;
-
-    if (this.zarrMeta.zarr_format !== 2) {
-      throw new Error(`Unsupported Zarr format: ${this.zarrMeta.zarr_format}`);
+    this.zarrMeta = await this.getMetadata();
+    if (typeof this.zarrMeta.dtype !== 'string' || this.zarrMeta.shape.length > 3 || this.zarrMeta.order !== 'C') {
+      throw new Error('Zarr voxel access requires a 1D–3D C-order scalar array');
     }
 
     // Parse dtype to determine bytes per element and endianness
@@ -49,9 +91,7 @@ export class ZarrVolumeProvider extends VolumeProvider {
 
     // Zarr shape is [z, y, x] for 3D volumes (C-order)
     const shape = this.zarrMeta.shape;
-    const nz = shape.length >= 3 ? shape[0] : 1;
-    const ny = shape.length >= 2 ? shape[1] : 1;
-    const nx = shape.length >= 1 ? (shape.length >= 3 ? shape[2] : shape[0]) : 1;
+    const [nx = 1, ny = 1, nz = 1] = shape.slice().reverse();
 
     this.info = {
       nx,
@@ -75,9 +115,7 @@ export class ZarrVolumeProvider extends VolumeProvider {
     const chunkShape = this.zarrMeta!.chunks;
 
     // Zarr chunk shape is [cz, cy, cx] in C-order
-    const czSize = chunkShape.length >= 3 ? chunkShape[0] : 1;
-    const cySize = chunkShape.length >= 2 ? chunkShape[1] : 1;
-    const cxSize = chunkShape.length >= 1 ? (chunkShape.length >= 3 ? chunkShape[2] : chunkShape[0]) : 1;
+    const [cxSize = 1, cySize = 1, czSize = 1] = chunkShape.slice().reverse();
 
     // Compute how many Zarr chunks span each dimension
     const zarrChunksZ = Math.ceil(nz / czSize);
@@ -219,7 +257,7 @@ export class ZarrVolumeProvider extends VolumeProvider {
 
     try {
       const fs = await import('fs');
-      return fs.readFileSync(fullPath, 'utf-8');
+      return await fs.promises.readFile(fullPath, 'utf-8');
     } catch {
       return null;
     }
@@ -375,6 +413,7 @@ export class ZarrVolumeProvider extends VolumeProvider {
     const le = this.littleEndian;
     const dtype = this.zarrMeta.dtype;
 
+    if (typeof dtype !== 'string') throw new Error('Structured Zarr data is unsupported');
     const match = dtype.match(/^([<>|])([a-z])(\d+)$/i);
     if (!match) {
       // Default: treat as float32

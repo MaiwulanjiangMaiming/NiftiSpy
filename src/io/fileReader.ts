@@ -51,63 +51,18 @@ export function readLocalFilePartial(fsPath: string, start: number, end: number)
   });
 }
 
-export function readHttpPartial(urlStr: string, start: number, end: number, signal?: AbortSignal): Promise<Uint8Array> {
-  return new Promise((resolve, reject) => {
-    const url = new URL(urlStr);
-    const isHttps = url.protocol === 'https:';
-    const mod = isHttps ? https : http;
-    const agent = isHttps ? httpsAgent : httpAgent;
-    const options: http.RequestOptions = {
-      hostname: url.hostname,
-      port: url.port || (isHttps ? 443 : 80),
-      path: url.pathname + url.search,
-      method: 'GET',
-      headers: { Range: `bytes=${start}-${end}` },
-      agent,
-    };
-
-    const req = mod.request(options, (res) => {
-      if (res.statusCode === 206 || res.statusCode === 200) {
-        const chunks: Buffer[] = [];
-        res.on('data', (chunk: Buffer) => chunks.push(chunk));
-        res.on('end', () => {
-          const total = chunks.reduce((s, c) => s + c.length, 0);
-          const result = Buffer.alloc(total);
-          let off = 0;
-          for (const chunk of chunks) {
-            chunk.copy(result, off);
-            off += chunk.length;
-          }
-          resolve(new Uint8Array(result.buffer, result.byteOffset, result.byteLength));
-        });
-      } else {
-        reject(new Error(`HTTP ${res.statusCode}`));
-      }
-    });
-    req.on('error', reject);
-    // Timeout — prevent infinite hangs on half-open connections
-    req.setTimeout(HTTP_TIMEOUT_MS, () => {
-      req.destroy(new Error(`HTTP request timeout after ${HTTP_TIMEOUT_MS}ms`));
-    });
-    if (signal) {
-      const onAbort = () => {
-        req.destroy();
-        reject(new DOMException('Aborted', 'AbortError'));
-      };
-      signal.addEventListener('abort', onAbort, { once: true });
-    }
-    req.end();
-  });
+export async function readHttpPartial(
+  urlStr: string,
+  start: number,
+  end: number,
+  signal?: AbortSignal,
+): Promise<Uint8Array> {
+  const target = new Uint8Array(end - start + 1);
+  const length = await readRange(urlStr, start, end, target, 0, signal, true);
+  return target.subarray(0, length);
 }
 
-/**
- * Fetch an HTTP byte-range and write it directly into a pre-allocated buffer
- * at the given offset. Avoids the intermediate Buffer[] + concat allocation
- * that readHttpPartial performs — critical when downloading many large
- * parallel chunks (each 8–32 MB) into a single contiguous volume buffer.
- *
- * Returns the number of bytes written.
- */
+/** Read exactly one block, without allowing a server to overwrite another range. */
 export function readHttpPartialInto(
   urlStr: string,
   start: number,
@@ -116,54 +71,94 @@ export function readHttpPartialInto(
   offset: number,
   signal?: AbortSignal,
 ): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const url = new URL(urlStr);
-    const isHttps = url.protocol === 'https:';
-    const mod = isHttps ? https : http;
-    const agent = isHttps ? httpsAgent : httpAgent;
-    const options: http.RequestOptions = {
-      hostname: url.hostname,
-      port: url.port || (isHttps ? 443 : 80),
-      path: url.pathname + url.search,
-      method: 'GET',
-      headers: { Range: `bytes=${start}-${end}` },
-      agent,
-    };
+  return readRange(urlStr, start, end, target, offset, signal, false);
+}
 
-    let written = 0;
-    const req = mod.request(options, (res) => {
-      if (res.statusCode === 206 || res.statusCode === 200) {
-        res.on('data', (chunk: Buffer) => {
-          // Bounds check — prevent writing past target buffer if server
-          // returns more data than expected (e.g. ignored Range header)
-          const remaining = target.length - offset - written;
-          if (remaining <= 0) return;
-          const copyLen = Math.min(chunk.byteLength, remaining);
-          if (copyLen === chunk.byteLength) {
-            target.set(new Uint8Array(chunk.buffer, chunk.byteOffset, copyLen), offset + written);
-          } else {
-            // Partial copy — chunk exceeds remaining space
-            target.set(new Uint8Array(chunk.buffer, chunk.byteOffset, copyLen), offset + written);
-          }
-          written += copyLen;
-        });
-        res.on('end', () => resolve(written));
-      } else {
-        reject(new Error(`HTTP ${res.statusCode}`));
-      }
-    });
-    req.on('error', reject);
-    // Timeout — prevent infinite hangs on half-open connections
-    req.setTimeout(HTTP_TIMEOUT_MS, () => {
-      req.destroy(new Error(`HTTP request timeout after ${HTTP_TIMEOUT_MS}ms`));
-    });
-    if (signal) {
-      const onAbort = () => {
-        req.destroy();
-        reject(new DOMException('Aborted', 'AbortError'));
-      };
-      signal.addEventListener('abort', onAbort, { once: true });
+function readRange(
+  urlStr: string,
+  start: number,
+  end: number,
+  target: Uint8Array,
+  offset: number,
+  signal: AbortSignal | undefined,
+  allowEof: boolean,
+): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const want = end - start + 1;
+    if (
+      ![start, end, offset].every(Number.isSafeInteger) ||
+      start < 0 ||
+      want <= 0 ||
+      offset < 0 ||
+      offset + want > target.length
+    ) {
+      reject(new Error('Invalid HTTP byte range'));
+      return;
     }
-    req.end();
+    signal?.throwIfAborted();
+    const mod = urlStr.startsWith('https:') ? https : http;
+    const req = mod.get(
+      urlStr,
+      {
+        agent: getAgentForUrl(urlStr),
+        signal,
+        headers: { Range: 'bytes=' + start + '-' + end, 'Accept-Encoding': 'identity' },
+      },
+      (res) => {
+        const fail = (message: string) => {
+          reject(new Error(message));
+          res.destroy();
+        };
+        let expected = want;
+        res.on('error', reject);
+        if (res.statusCode === 206) {
+          const range = /^bytes (\d+)-(\d+)\/(\d+|\*)$/i.exec(res.headers['content-range'] || '');
+          const total = Number(range?.[3]);
+          const last = allowEof && Number.isSafeInteger(total) ? Math.min(end, total - 1) : end;
+          if (!range || Number(range[1]) !== start || Number(range[2]) !== last || last < start) {
+            fail('Mismatched HTTP Content-Range');
+            return;
+          }
+          expected = last - start + 1;
+        } else if (res.statusCode === 200 && start === 0) {
+          const length = Number(res.headers['content-length']);
+          // Only accept an ignored Range for a full-file request or a short
+          // header probe that happens to contain the whole file.
+          if (!Number.isSafeInteger(length) || length > want || (!allowEof && length !== want)) {
+            fail('Server ignored HTTP Range');
+            return;
+          }
+          expected = length;
+        } else {
+          fail('Unexpected range response HTTP ' + res.statusCode);
+          return;
+        }
+        let written = 0;
+        res.on('data', (chunk: Buffer) => {
+          if (written + chunk.length > expected) {
+            fail('Oversized HTTP byte range');
+            return;
+          }
+          target.set(chunk, offset + written);
+          written += chunk.length;
+        });
+        res.on('end', () => {
+          if (written !== expected) reject(new Error('Short HTTP byte range'));
+          else resolve(written);
+        });
+      },
+    );
+    req.on('error', reject);
+    req.setTimeout(HTTP_TIMEOUT_MS, () => req.destroy(new Error('HTTP request timed out')));
+  });
+}
+
+/** Cancel just this wait, without interrupting a shared scan or download. */
+export function waitForRead<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const cancel = () => reject(new DOMException('Aborted', 'AbortError'));
+    if (signal.aborted) cancel();
+    else signal.addEventListener('abort', cancel, { once: true });
+    work.then(resolve, reject).finally(() => signal.removeEventListener('abort', cancel));
   });
 }

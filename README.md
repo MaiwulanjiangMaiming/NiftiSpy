@@ -18,6 +18,8 @@ Open NIfTI, NumPy, NRRD, MetaImage, MRC, DICOM and FreeSurfer volumes directly i
 ## Highlights
 
 - Fast initial preview for large volumes
+- 4D time navigation across slices, readouts, projection and comparison
+- Calibrated measurements on the active image, slice and frame
 - Axial, coronal, sagittal, and 3D MIP views (grab-to-rotate virtual trackball)
 - Intensity-based image registration (To MNI / Align to reference) with resolution-preserving overlay & side-by-side compare
 - Remote-friendly loading through a local proxy
@@ -35,50 +37,49 @@ Open NIfTI, NumPy, NRRD, MetaImage, MRC, DICOM and FreeSurfer volumes directly i
 
 ## Supported Files
 
-- `.nii`
-- `.nii.gz`
-- `.hdr`
-- `.npy`, `.npz` (NumPy arrays and archives, 1D–4D)
-- `.nrrd`, `.nhdr` (raw, gzip, ASCII; attached or detached data)
-- `.mha`, `.mhd` (MetaImage, attached or detached data)
-- `.mrc`, `.mrcs` (MRC / MRC2014, modes 0/1/2/6)
-- `.mgh`, `.mgz` (FreeSurfer, big-endian and gzip)
-- `.dcm`, `.dicom`, `.ima` (uncompressed single-file DICOM, single- or multi-frame)
-- `.zarr` (Zarr v2 metadata inspector; voxel rendering not yet enabled)
+NiftiSpy opens source files read-only. Choose the header for paired files and the individual array for Zarr.
 
-## NumPy Support
+| Format | File to open | Supported data |
+| --- | --- | --- |
+| NIfTI-1 / NIfTI-2 | `.nii`, `.nii.gz`, `.hdr` | Scalar volumes through 4D, including paired headers with a sibling `.img` or `.IMG`. |
+| Analyze 7.5 | `.hdr` | Paired scalar images. Keep the matching `.img` or `.IMG` beside the header. |
+| NumPy | `.npy`, `.npz` | Nonempty 1D–4D numeric or Boolean arrays. NPY v1–v3 and stored or deflated NPZ members. |
+| NRRD | `.nrrd`, `.nhdr` | Scalar 1D–4D, time last. Raw, gzip or ASCII, with attached data or one external file. |
+| ITK MetaImage | `.mha`, `.mhd` | Scalar 2D–4D. Raw or zlib-compressed binary, or uncompressed ASCII, with attached data or one external file. |
+| MRC / MRC2014 | `.mrc`, `.mrcs` | Orthogonal cells, modes 0, 1, 2 and 6. Stacks open along Z. |
+| FreeSurfer | `.mgh`, `.mgz` | Big-endian scalar volumes, including multiple frames and gzip compression. |
+| DICOM | `.dcm`, `.dicom`, `.ima` | One uncompressed monochrome file, single frame or a classic multi-frame stack. |
+| Zarr v2 | `.zarray` inside an array directory | Metadata only. |
 
-- **Formats**: `.npy` files (v1–v3 headers), C or Fortran order; `.npz` archives (stored or deflated members)
-- **Dtypes**: uint8/int8/uint16/int16/uint32/int32/float16/float32/float64, 64-bit ints and bools
-- **Layout**: 2D arrays open as an axial slice; 3D/4D arrays map to NIfTI x-fastest voxel order
-- **How to open**: Double-click a `.npy` / `.npz` file; no conversion step or temporary files
-- **Limitations**: complex/structured dtypes are rejected; no write support
+NIfTI, Analyze, NRRD and MetaImage support signed and unsigned 8-, 16- and 32-bit integers and 32- and 64-bit floating-point values. For vector images or interleaved channels, export each component as a separate scalar volume.
 
-## Other Volume Formats
+### NumPy arrays and archives
 
-Every non-NIfTI format is parsed in the extension host into the same NIfTI-shaped header the viewer already uses, so caching, LOD, statistics, rendering and registration behave identically.
+NiftiSpy maps the fastest-varying axis to X. A C-order array with shape `(2, 3, 4, 5)` has two frames, three slices, four rows and five columns. The equivalent Fortran-order shape is `(5, 4, 3, 2)`. NumPy files supply no patient orientation or physical spacing.
 
-- **Remote-SSH**: raw layouts (`.mrc`, `.npy`, raw NRRD, MetaImage) are sliced on the remote disk through the local proxy, so scrolling never transfers the whole volume. Large WAN volumes use slice mode; small files stream once through the forwarded proxy.
-- **Compressed / big-endian**: `.npz`, `.mgz`, gzip NRRD, compressed MetaImage and big-endian data are materialized once into a little-endian temporary file, so each slice request is a random read instead of a re-inflation.
-- **Detached headers**: `.nhdr` / `.mhd` resolve their external data file relative to the header and are read directly.
-- **Orientation**: NRRD `space directions/origin`, MetaImage `TransformMatrix/Offset`, MRC `mapc/mapr/maps` and FreeSurfer `Mdc/Pxyz` are mapped to an sform when present.
-- **Limitations**: read-only; complex/structured NumPy dtypes and MRC complex/float16 modes are rejected.
+- Supported dtypes include Boolean, signed and unsigned 8-, 16-, 32- and 64-bit integers, and float16, float32 and float64. Complex, structured and object arrays are unsupported.
+- 64-bit integers must fall within ±(2⁵³ − 1). The reader keeps them in float64. Preview and slice paths that use float32 can round large labels or high-precision values.
+- For `scan.npz`, NiftiSpy prefers a supported `scan.npy` member. Otherwise it picks the first supported 2D–4D array in archive order, falling back to a 1D array. Export a specific member as `.npy` to choose it explicitly. ZIP64 archives are unsupported.
 
-## DICOM Support
+### Detached files and spatial metadata
 
-- **Layouts**: single-frame and multi-frame (enhanced) DICOM, explicit/implicit VR little endian and explicit VR big endian
-- **Metadata**: PixelSpacing, slice spacing/thickness, and rescale slope/intercept are applied to the intensity scale
-- **Orientation**: ImageOrientationPatient / ImagePositionPatient are converted from LPS to RAS and published as an sform
-- **Remote-SSH**: uncompressed little-endian files are sliced straight from the remote disk; big-endian files are byte-swapped once
-- **Limitations**: compressed transfer syntaxes (JPEG, JPEG-LS, JPEG 2000, RLE, deflated) and DICOM series folders are not supported; export an uncompressed copy or a NIfTI volume for those
+Open the header and keep its data file at the path specified relative to that header. For a `.raw` file, **Open With… → NiftiSpy (raw + header)** looks for a sibling `.nhdr`, `.mhd`, `.nrrd` or `.mha` that references it. A standalone raw payload lacks the dimensions and datatype required to open it.
 
-## Zarr Metadata Preview
+NRRD uses direction vectors for spacing and a declared RAS or LPS space for anatomical orientation. MetaImage uses the ITK transform and origin. FreeSurfer uses the RAS geometry when its validity flag is set. MRC uses the cell sampling grid, axis mapping and origin, retaining distances in ångströms.
 
-Double-clicking a `.zarr` directory opens a read-only metadata inspector. It validates `.zarray` and reports dimensions, chunk grid, dtype and compressor.
+Compressed, byte-swapped or converted data may require a temporary file on the extension host for on-demand slicing. Setting `niftispy.remoteCacheBudgetMB` to `0` disables reuse of converted files on subsequent opens. Per-open temporary files may still be needed.
 
-- **Supported metadata**: Zarr v2 directories (`.zarr`); zlib/gzip, blosc and lz4 chunk metadata
-- **How to open**: Double-click a `.zarr` directory in the VS Code file explorer
-- **Limitations**: volume rendering for Zarr is not wired into the viewer yet; convert the array to `.npy` / `.nii.gz` to visualize it. No write support.
+### DICOM
+
+The reader supports implicit or explicit VR little endian and explicit VR big endian. It decodes signed and unsigned 8-, 16- and 32-bit containers with right-aligned stored bits, plus float and double pixel data. It applies top-level rescale slope and intercept, reads pixel and slice spacing, and converts patient orientation and position from LPS to RAS when available.
+
+Classic multi-frame files open as a Z stack with common geometry. MONOCHROME1 display inversion is not applied automatically. For a series directory, compressed transfer syntax, color image or enhanced DICOM with shared or per-frame functional groups, convert to a scalar NIfTI volume first.
+
+### Zarr metadata preview
+
+Expand the array directory in Explorer and open its `.zarray` file, including for arrays nested inside a `.zarr` group. If it opens as text, choose **Reopen Editor With… → NiftiSpy (Zarr metadata)**.
+
+The inspector reports every axis, chunk shape, grid, dtype, storage order and compressor. The logical chunk count includes partial edge chunks and may exceed the number of files stored on disk. To view voxels, export the array to `.npy` or `.nii.gz`.
 
 ## Install
 
@@ -95,7 +96,7 @@ Install from [Open VSX](https://open-vsx.org/extension/maiwulanjiangmaiming/nift
 ```bash
 git clone https://github.com/MaiwulanjiangMaiming/NiftiSpy.git
 cd NiftiSpy
-npm install
+npm ci
 npm run build
 ```
 
@@ -111,19 +112,9 @@ npm run build:native
 
 This builds the Rust crate and copies the resulting binding to `native/index.node`.
 
-### Multi-Core Parallel Gzip Decompression (v2.2.0)
+The packaged extension picks a native binary by architecture and OS. Eligible gzip files can use a parallel decompressor. Setting `niftispy.nativeAcceleration` to `off` prevents new native host calls. Both `auto` and `force` respect format eligibility and size thresholds. If no binding loads, `force` shows a warning once and decoding continues in JavaScript.
 
-For local `.nii.gz` files, NiftiSpy 2.2.0 ships a multi-core parallel decompression backend built on [`rusty-rapidgzip`](https://crates.io/crates/rusty-rapidgzip) (libdeflate-based). A 3-stage pipeline (speculative DEFLATE block-boundary scan → multi-core decode → ordered serialize) runs on all available CPU cores via a libuv worker thread, so the extension host stays responsive.
-
-Benchmark on a 342MB compressed / 465MB decompressed MRI volume (Apple Silicon, 12 cores):
-
-| Backend | Time | Throughput | Speedup |
-| --- | --- | --- | --- |
-| zlib streaming (Node.js) | ~1150 ms | ~400 MB/s | 1.0× |
-| libdeflate single-core (v2.1.4) | ~830 ms | ~560 MB/s | 1.4× |
-| **rusty-rapidgzip multi-core (v2.2.0)** | **~300 ms** | **~1550 MB/s** | **3.8×** |
-
-The binary is keyed by platform and architecture (`niftispy_native.darwin-arm64.node`, `niftispy_native.linux-x64-gnu.node`, `niftispy_native.win32-x64-msvc.node`) and selected automatically at runtime. Platforms without a bundled binary use the JavaScript path. Byte-for-byte verified against the zlib reference.
+The optional webview WASM windowing kernel runs independently of the host module. The status bar adds WASM only after a webview initializes it. The checked-in inline module is enough for regular builds. Regeneration with `npm run build:wasm` requires Rust, the `wasm32-unknown-unknown` target and wasm-pack.
 
 ## Usage
 
@@ -134,6 +125,10 @@ The binary is keyed by platform and architecture (`niftispy_native.darwin-arm64.
 5. Drag to pan when zoomed in.
 6. Click to set the crosshair.
 7. Use `+ Add Image` for overlay or side-by-side comparison.
+
+For 4D data, use **Time T** to change the displayed frame. In comparison mode the reference drives time, with the other image capped at its last frame. Click two points in measurement mode for a length or drag a rectangle for an area. Measurements stay on the image, frame and plane where they were made. NIfTI spatial dimensions with a declared unit are converted to millimetres. Uncalibrated NumPy grids use voxels, MRC uses Å and unknown spatial units are labelled `unit`.
+
+In **Compare**, select exactly two images. The first click shows a world-coordinate overlay, the second shows the images side by side and the third returns to one image. Alignment is held in the viewer for its reference image. Verify orientation and landmarks before relying on a transform. The extension does not rewrite the source voxel data.
 
 ### Controls
 
@@ -146,6 +141,7 @@ The binary is keyed by platform and architecture (`niftispy_native.darwin-arm64.
 | Maximize a view | `A / C / S / M` buttons |
 | Auto contrast | `Auto` |
 | Reset view | `Reset` |
+| Export PNG | Camera button. Exports the maximized slice or initialized MIP, otherwise axial. |
 
 ## Loading Pipeline
 
@@ -159,7 +155,7 @@ NiftiSpy uses a preview-first pipeline so large images become viewable quickly b
 
 For Remote-SSH `.nii.gz` files, the host builds a seekable cache in one streaming decompression pass. Later slices read from that cache; only the requested plane crosses the tunnel. Server-side downsampling reduces interactive slice payloads. Full-resolution source volumes retain their original data.
 
-Version 3.1.0 upgrades the Remote-SSH slice relay itself:
+The Remote-SSH relay sends only the data needed for the current view.
 
 - **Native planes instead of expanded Float32.** The host asks the proxy for the native int8/int16 plane and gzips it for the tunnel (2–4× fewer bytes than Float32 before compression; the proxy only keeps the compressed body when it is smaller). The webview inflates and expands it with `decodeRawSlice`. Float32 sources still fall back to gzipped Float32.
 - **Client-side LRU cache.** Recently displayed planes are kept in the webview, so scrolling back and the full-resolution upgrade after a scroll burst hit memory instead of another SSH round trip. The cache is bounded by decoded bytes and entries, is cleared when the image/transport changes, and is seeded with the planes the initial preview already downloaded.
@@ -167,11 +163,15 @@ Version 3.1.0 upgrades the Remote-SSH slice relay itself:
 - **Explicit cancellation.** Every relay request carries an id; superseded wheel ticks send `sliceCancel`, so a fast scroll no longer leaves the remote host decompressing planes nobody will render.
 - **Compressed first preview.** The initial preview is encoded once into the same binary frame format `/preview-bin` uses, gzipped at level 1, and decoded on the webview's stream thread pool. The frame is sent only when compression actually saves at least 8%; small frames stay raw.
 
-These are local measurements of the production proxy/relay pipeline plus an explicit link model, not a live SSH capture. On a synthetic 512×512×96 int16 volume, one center axial plane is 1024 KB as Float32, 512 KB as native int16, and 216 KB as native int16 + gzip. At 60 ms RTT and 20 Mbps, the modeled per-plane latency drops from 460 ms to 144 ms; the first preview frame drops from 5.6 MB of Float32 planes to 392 KB. Run `npm run bench:slice -- 512 96 60 20` to reproduce the numbers for another link.
+Local measurements of the production proxy/relay pipeline feed a link model. On a synthetic 512×512×96 int16 volume, one center axial plane uses 1024 KiB as Float32, 512 KiB as native int16 and about 216 KiB as native int16 + gzip. At 60 ms RTT and 20 Mbps, the benchmark estimates about 479 ms and 148 ms per plane for Float32 and compressed int16 respectively. The uncompressed binary preview frame is about 1,409 KiB including its header. Gzip reduces it to about 392 KiB on this fixture. Run `npm run bench:slice -- 512 96 60 20` to reproduce the numbers for another link.
+
+The **Load full volume** button explicitly requests all frames. With `niftispy.fullVolumePolicy` set to `manual`, remote previews stay in slice mode until that button or a tool such as MIP, Compare or registration requests the entire image. Local files and direct extension-host reads can still use the normal loading path. Some virtual file systems require the host to read the whole source. Reopen files after changing the policy.
+
+If port forwarding is unavailable, the host can still relay the preview and slices. Each image has its own transfer and cancellation state. A missing block or a truncated file produces an error. Closing the image releases its host resources.
 
 The first preview skips uniform background planes, then advances to the center plane and complete orthogonal views. Verified center previews and coarse volumes are persisted for repeat opens. Background previews stop changing the view after the user scrolls.
 
-- `niftispy.remoteCacheBudgetMB`: remote disk budget, default **4096 MiB**; older entries are evicted by access time. Set **0** to keep the gzip-index fallback without an unpacked cache.
+- `niftispy.remoteCacheBudgetMB`: remote disk budget, default **4096 MiB**; older entries are evicted by access time. Set **0** to disable reusable host disk caches for subsequent loads. The host can still keep an index in RAM and create private temporary files for conversions. This setting leaves pre-existing cache files, the memory cache and the webview’s IndexedDB storage intact.
 - `niftispy.remoteCacheDirectory`: optional directory on the extension host. The default is a managed directory under the host's temporary directory. Original images are never modified; read-only or space-limited hosts retain the index fallback.
 
 Run `npm run bench:host -- 256 512` to profile a synthetic 256 MiB volume through the production host implementation. Reports include useful first preview, complete orthogonal preview, warm reopen, slice bytes, compression and server timings. These local measurements exclude actual SSH latency and bandwidth.
@@ -217,9 +217,11 @@ The extension contributes these settings:
 | `niftispy.defaultColormap` | `gray` | Initial colormap |
 | `niftispy.enableLOD` | `true` | Enables preview / LOD flow for gzip volumes |
 | `niftispy.previewMode` | `binary` | Preview transport format |
-| `niftispy.renderBackend` | `auto` | Slice renderer, `auto` selects best available |
-| `niftispy.fullVolumePolicy` | `debounced` | When full-volume loading is triggered |
-| `niftispy.nativeAcceleration` | `auto` | Native module policy |
+| `niftispy.renderBackend` | `auto` | `auto` and `canvas` use Canvas. Select `webgl` for GPU slices. |
+| `niftispy.fullVolumePolicy` | `adaptive` | When full-volume loading is triggered |
+| `niftispy.nativeAcceleration` | `auto` | Optional host module policy |
+| `niftispy.showPerfReport` | `false` | Initial debug mode. The workspace remembers later status bar toggles. |
+| `niftispy.remoteCacheBudgetMB` | `4096` | Host gzip cache budget in MiB. See cache behaviour above. |
 
 ## Development
 
@@ -238,8 +240,13 @@ npm run watch
 ### Tests
 
 ```bash
+npx tsc --noEmit
+npm run lint
+npm run format:check
 npm test
 ```
+
+For independent reader comparisons against NumPy, NiBabel, pydicom and SimpleITK, see [the offline format checks](scripts/qa/README.md).
 
 ### Benchmarks
 
@@ -251,6 +258,8 @@ npm run bench:slice -- 512 96 60 20
 ```
 
 ### Package
+
+Install the VS Code packaging CLI (`@vscode/vsce`) on PATH. The local packaging check used version 3.9.1.
 
 ```bash
 npm run package
@@ -264,7 +273,7 @@ npm run package
 
 ## Version
 
-- Current release: `3.1.0`
+- Project version `3.2.0`
 
 For release notes, see [CHANGELOG.md](CHANGELOG.md).
 

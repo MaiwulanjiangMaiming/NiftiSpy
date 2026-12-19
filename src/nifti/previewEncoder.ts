@@ -6,11 +6,13 @@ export function computeSliceMinMax(...slices: Float32Array[]): { min: number; ma
   for (const slice of slices) {
     for (let i = 0; i < slice.length; i++) {
       const value = slice[i];
+      if (!Number.isFinite(value)) continue;
       if (value < min) min = value;
       if (value > max) max = value;
     }
   }
 
+  if (!Number.isFinite(min)) return { min: 0, max: 1 };
   if (min === max) {
     max = min + 1;
   }
@@ -37,7 +39,8 @@ export function encodePreviewBinary(
   const coronalBuf = Buffer.from(slices.coronal.buffer, slices.coronal.byteOffset, slices.coronal.byteLength);
   const sagittalBuf = Buffer.from(slices.sagittal.buffer, slices.sagittal.byteOffset, slices.sagittal.byteLength);
 
-  const totalLen = 4 + headerBuf.length + 4 * 7 + axialBuf.length + 4 + coronalBuf.length + 4 + sagittalBuf.length;
+  // JSON length, min/max, three slice indices and three byte lengths.
+  const totalLen = 4 * 9 + headerBuf.length + axialBuf.length + coronalBuf.length + sagittalBuf.length;
   const buf = Buffer.alloc(totalLen);
   let offset = 0;
 
@@ -70,7 +73,6 @@ export function encodePreviewBinary(
   buf.writeUInt32LE(sagittalBuf.length, offset);
   offset += 4;
   sagittalBuf.copy(buf, offset);
-  offset += sagittalBuf.length;
 
   return buf;
 }

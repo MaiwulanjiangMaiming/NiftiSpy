@@ -1,3 +1,4 @@
+import { spatialLabel } from './spatialUnits';
 import type { NiiHeader } from '../nii-parser';
 import type { Axis, TypedArray, VolumeImage } from './types';
 import type { Measurement } from './measure';
@@ -26,6 +27,9 @@ export interface InteractionViewState {
 }
 
 export interface SliceFrameView {
+  factor: number;
+  index?: number;
+  time?: number;
   data: Float32Array;
   width: number;
   height: number;
@@ -47,6 +51,7 @@ export interface InteractionHost {
   readonly viewFlips: Record<string, FlipFlags>;
   readonly currentSlices: Record<Axis, SliceFrameView | null>;
   readonly volumeData: TypedArray | null;
+  readonly fullVolumeLoaded: boolean;
   readonly dataSlope: number;
   readonly dataInter: number;
   readonly perfProfile: { readonly tier: 'high' | 'medium' | 'low' };
@@ -149,6 +154,7 @@ export function setupInteraction(host: InteractionHost): void {
   host
     .initWasmBindings()
     .then((bindings) => {
+      if (bindings) host.postMessage({ type: 'wasmReady' });
       if (bindings?.hasSimd()) {
         console.log('[NiftiSpy] WASM SIMD128 acceleration active');
       }
@@ -168,13 +174,20 @@ export function setupInteraction(host: InteractionHost): void {
   const sidebar = document.getElementById('sidebar') as HTMLDivElement;
   const sidebarResize = document.getElementById('sidebar-resize') as HTMLDivElement;
 
-  let renderTimer: number | null = null;
+  let renderTimer: number | null = null,
+    watchdog: number | null = null;
   const scheduleRender = () => {
-    if (renderTimer) cancelAnimationFrame(renderTimer);
-    renderTimer = requestAnimationFrame(() => {
+    if (renderTimer !== null) return;
+    // Some background and non-activating WebViews suspend animation frames.
+    // A delayed tick keeps the selected time and displayed image in sync.
+    const paint = () => {
+      if (renderTimer !== null) cancelAnimationFrame(renderTimer);
+      if (watchdog !== null) window.clearTimeout(watchdog);
+      renderTimer = watchdog = null;
       host.renderAllViews();
-      renderTimer = null;
-    });
+    };
+    renderTimer = requestAnimationFrame(paint);
+    watchdog = window.setTimeout(paint, 150);
   };
 
   wwSlider?.addEventListener('input', () => {
@@ -236,12 +249,28 @@ export function setupInteraction(host: InteractionHost): void {
       host.scheduledActiveIndex = null;
     }
     if (!host.compareMode) {
+      const a = host.images[host.compareIdxA],
+        b = host.images[host.compareIdxB];
+      const active = host.images[host.activeImageIdx];
+      btnCompare.disabled = true;
       try {
         await host.ensureImageData(host.compareIdxA, 'active');
+        if (host.images[host.compareIdxB] !== b || host.images[host.activeImageIdx] !== active) return;
         await host.ensureImageData(host.compareIdxB, 'active');
+        if (
+          host.images[host.compareIdxA] !== a ||
+          host.images[host.compareIdxB] !== b ||
+          host.images[host.activeImageIdx] !== active ||
+          !a?.data ||
+          !b?.data
+        )
+          return;
       } catch (err) {
+        host.showToast('Failed to prepare compare mode. Reopen the images and retry.');
         console.error('Failed to prepare compare mode:', err);
         return;
+      } finally {
+        btnCompare.disabled = false;
       }
       host.compareMode = true;
       host.compareLayout = 'overlay';
@@ -267,8 +296,8 @@ export function setupInteraction(host: InteractionHost): void {
       const img0 = host.cmpImg(0);
       const img1 = host.cmpImg(1);
       if (!img0 || !img1) return;
-      host.applyImageState(img0, true);
       host.activeImageIdx = host.images.indexOf(img0);
+      host.applyImageState(img0, true);
       if (cmapSelect && img0) {
         cmapSelect.value = img0.colormap;
         host.colormap = img0.colormap;
@@ -352,7 +381,7 @@ export function setupInteraction(host: InteractionHost): void {
 
   const overlayCmapSelect = document.getElementById('overlay-colormap') as HTMLSelectElement;
   overlayCmapSelect?.addEventListener('change', () => {
-    const overlayImg = host.cmpImg(1);
+    const overlayImg = host.images[host.compareIdxB];
     if (overlayImg) overlayImg.colormap = overlayCmapSelect.value;
     if (host.compareMode) host.renderAllViews();
   });
@@ -386,6 +415,10 @@ export function setupInteraction(host: InteractionHost): void {
   // Measurement mode toggle
   const btnMeasure = document.getElementById('btn-measure') as HTMLButtonElement;
   btnMeasure?.addEventListener('click', () => {
+    if (host.compareMode) {
+      host.showToast('Select a single image before measuring.');
+      return;
+    }
     host.measureMode = !host.measureMode;
     btnMeasure.classList.toggle('active', host.measureMode);
     host.measureClickPending = null;
@@ -408,9 +441,39 @@ export function setupInteraction(host: InteractionHost): void {
   btnExport?.addEventListener('click', () => {
     if (!host.header) return;
     // Determine which axis to export (maximized or axial default)
-    const exportAxis: Axis = (host.maximizedView as Axis) || 'axial';
+    const exportAxis = (host.maximizedView || 'axial') as Axis | 'mip';
     const canvas = host.canvases[exportAxis];
     if (!canvas) return;
+    // Slider updates and wheel motion are batched into the next animation frame.
+    // Paint the selected plane synchronously before taking the PNG snapshot.
+    if (exportAxis === 'mip') {
+      if (!host.fullVolumeLoaded || !host.mipInitialized) {
+        host.showToast('Click the MIP view and wait for the projection to load.');
+        return;
+      }
+      host.paintMIP(false);
+    } else {
+      const displayed = host.currentSlices[exportAxis];
+      if (
+        !host.fullVolumeLoaded &&
+        (host.volumeData ||
+          !displayed ||
+          displayed.index !== host.sliceIdx[exportAxis] ||
+          displayed.time !== host.timeIdx ||
+          displayed.factor > 1)
+      ) {
+        host.showToast('Wait for the full-resolution slice before exporting.');
+        return;
+      }
+      host.updateSingleView(exportAxis);
+    }
+    const source = host.images[host.activeImageIdx];
+    const captured = {
+      sliceIndex: exportAxis === 'mip' ? 0 : host.sliceIdx[exportAxis],
+      timeIdx: host.timeIdx,
+      fileName: source?.name,
+      loadId: source?.loadId,
+    };
     canvas.toBlob((blob) => {
       if (!blob) return;
       const reader = new FileReader();
@@ -419,7 +482,7 @@ export function setupInteraction(host: InteractionHost): void {
         host.postMessage({
           type: 'exportSlice',
           axis: exportAxis,
-          sliceIndex: host.sliceIdx[exportAxis],
+          ...captured,
           data: Array.from(new Uint8Array(arrayBuffer)),
         });
       };
@@ -598,16 +661,39 @@ export function setupInteraction(host: InteractionHost): void {
       dragStartY = 0;
     let dragMoved = false;
     let suppressClickUntil = 0;
+    const measureContext = (x1: number, y1: number, x2: number, y2: number) => {
+      const h = host.header!;
+      const vs = host.viewState[axis],
+        rect = canvas.getBoundingClientRect();
+      const aspect = (axis === 'sagittal' ? h.ny * h.dy : h.nx * h.dx) / (axis === 'axial' ? h.ny * h.dy : h.nz * h.dz);
+      const w = Math.min(rect.width, rect.height * aspect) * vs.zoom,
+        height = w / aspect;
+      const left = (rect.width - w) / 2 + vs.panX,
+        top = (rect.height - height) / 2 + vs.panY;
+      return {
+        unit: spatialLabel(h, host.images[host.activeImageIdx]?.name),
+        image: host.images[host.activeImageIdx]?.header ?? undefined,
+        t: host.timeIdx,
+        slice: host.sliceIdx[axis],
+        uv: [(x1 - left) / w, (y1 - top) / height, (x2 - left) / w, (y2 - top) / height] as [
+          number,
+          number,
+          number,
+          number,
+        ],
+      };
+    };
+    let pendingKey = '';
     let isPinching = false;
     let lastPinchDist = 0;
 
     canvas.addEventListener('mousedown', (e) => {
       if (e.button === 0) {
         // ROI measurement: click and drag
-        if (host.measureMode) {
+        if (host.measureMode && !host.compareMode) {
           const rect = canvas.getBoundingClientRect();
           host.measureDragStart = { x: e.clientX - rect.left, y: e.clientY - rect.top, axis };
-          host.measureClickPending = null; // Cancel any pending line click
+
           return;
         }
         isDragging = true;
@@ -644,8 +730,15 @@ export function setupInteraction(host: InteractionHost): void {
         const dx = Math.abs(endX - host.measureDragStart.x);
         const dy = Math.abs(endY - host.measureDragStart.y);
         if (dx > 5 || dy > 5) {
+          host.measureClickPending = null;
+          suppressClickUntil = Date.now() + 80;
           const area = host.computeRoiArea(axis, host.measureDragStart.x, host.measureDragStart.y, endX, endY);
+          if (!(area > 0)) {
+            host.measureDragStart = null;
+            return;
+          }
           host.measurements.push({
+            ...measureContext(host.measureDragStart.x, host.measureDragStart.y, endX, endY),
             type: 'roi',
             axis,
             x1: host.measureDragStart.x,
@@ -655,7 +748,9 @@ export function setupInteraction(host: InteractionHost): void {
             area,
           });
           host.drawMeasurements(host.measurements, host.highContrastPreferred);
-          host.a11yAnnounce(`ROI area: ${area.toFixed(2)} mm²`);
+          host.a11yAnnounce(
+            `ROI area: ${area.toFixed(2)} ${spatialLabel(host.header, host.images[host.activeImageIdx]?.name)}²`,
+          );
         }
         host.measureDragStart = null;
         return;
@@ -728,7 +823,19 @@ export function setupInteraction(host: InteractionHost): void {
       const clickY = e.clientY - rect.top;
 
       // Measurement mode: line measurement (click two points)
-      if (host.measureMode && !host.measureDragStart) {
+      if (host.measureMode && !host.compareMode && !host.measureDragStart) {
+        const key = [
+          host.activeImageIdx,
+          host.timeIdx,
+          host.sliceIdx[axis],
+          host.viewState[axis].zoom,
+          host.viewState[axis].panX,
+          host.viewState[axis].panY,
+          rect.width,
+          rect.height,
+        ].join('/');
+        if (key !== pendingKey) host.measureClickPending = null;
+        pendingKey = key;
         if (!host.measureClickPending) {
           host.measureClickPending = { x: clickX, y: clickY, axis };
         } else if (host.measureClickPending.axis === axis) {
@@ -739,7 +846,12 @@ export function setupInteraction(host: InteractionHost): void {
             clickX,
             clickY,
           );
+          if (!(distance > 0)) {
+            host.measureClickPending = null;
+            return;
+          }
           host.measurements.push({
+            ...measureContext(host.measureClickPending.x, host.measureClickPending.y, clickX, clickY),
             type: 'line',
             axis,
             x1: host.measureClickPending.x,
@@ -750,7 +862,9 @@ export function setupInteraction(host: InteractionHost): void {
           });
           host.measureClickPending = null;
           host.drawMeasurements(host.measurements, host.highContrastPreferred);
-          host.a11yAnnounce(`Line measurement: ${distance.toFixed(2)} mm`);
+          host.a11yAnnounce(
+            `Line measurement: ${distance.toFixed(2)} ${spatialLabel(host.header, host.images[host.activeImageIdx]?.name)}`,
+          );
         } else {
           host.measureClickPending = { x: clickX, y: clickY, axis };
         }
@@ -1010,21 +1124,10 @@ export function setupInteraction(host: InteractionHost): void {
             px = host.sliceIdx.sagittal;
           }
           if (px >= 0 && px < hi!.nx && py >= 0 && py < hi!.ny && pz >= 0 && pz < hi!.nz) {
-            const other = isRight ? img0 : img1;
-            if (!img.data || !other.data) {
-              coordEl.textContent = '';
-              return;
-            }
-            const val = img.data[pz * hi!.ny * hi!.nx + py * hi!.nx + px] * img.slope + img.inter;
             const [wx, wy, wz] = host.voxelToWorld(hi!, px, py, pz);
-            // Align-aware sampling for the counterpart value.
-            const ov = host.compareRenderer.sampleImageAtWorld(other, wx, wy, wz);
-            const otherVal: string = ov === null ? '---' : ov.toFixed(4);
-            const name0 = isRight ? other.name : img.name;
-            const name1 = isRight ? img.name : other.name;
-            const v0 = isRight ? otherVal : val.toFixed(4);
-            const v1 = isRight ? val.toFixed(4) : otherVal;
-            coordEl.textContent = `${name0}: ${v0}\n${name1}: ${v1}`;
+            const a = host.compareRenderer.sampleImageAtWorld(img0, wx, wy, wz);
+            const b = host.compareRenderer.sampleImageAtWorld(img1, wx, wy, wz);
+            coordEl.textContent = `${img0.name}: ${a?.toFixed(4) ?? '---'}\n${img1.name}: ${b?.toFixed(4) ?? '---'}`;
           }
         } else {
           const { nx, ny, nz, dx, dy, dz } = h0!;
@@ -1047,8 +1150,11 @@ export function setupInteraction(host: InteractionHost): void {
             coordEl.textContent = '';
             return;
           }
-          const nx_mouse = (mouseX - imgLeft) / imgW;
-          const ny_mouse = (mouseY - imgTop) / imgH;
+          const flips = host.computeFlipsForHeader(h0!)[axis];
+          const u = (mouseX - imgLeft) / imgW,
+            v = (mouseY - imgTop) / imgH;
+          const nx_mouse = flips.flipX ? 1 - u : u;
+          const ny_mouse = flips.flipY ? 1 - v : v;
           let px: number, py: number, pz: number;
           if (axis === 'axial') {
             px = Math.floor(nx_mouse * nx);
@@ -1068,11 +1174,12 @@ export function setupInteraction(host: InteractionHost): void {
               coordEl.textContent = '';
               return;
             }
-            const val0 = img0.data[pz * ny * nx + py * nx + px] * img0.slope + img0.inter;
+
             const [wx, wy, wz] = host.voxelToWorld(h0!, px, py, pz);
+            const val0 = host.compareRenderer.sampleImageAtWorld(img0, wx, wy, wz);
             const ov = host.compareRenderer.sampleImageAtWorld(img1, wx, wy, wz);
             const val1Str: string = ov === null ? '---' : ov.toFixed(4);
-            coordEl.textContent = `${img0.name}: ${val0.toFixed(4)}\n${img1.name}: ${val1Str}`;
+            coordEl.textContent = `${img0.name}: ${val0?.toFixed(4) ?? '---'}\n${img1.name}: ${val1Str}`;
           }
         }
         return;
@@ -1124,16 +1231,27 @@ export function setupInteraction(host: InteractionHost): void {
       if (px >= 0 && px < nx && py >= 0 && py < ny && pz >= 0 && pz < nz) {
         let val: number | null = null;
         if (host.volumeData) {
-          val = host.volumeData[pz * ny * nx + py * nx + px] * host.dataSlope + host.dataInter;
+          val =
+            host.volumeData[(((host.timeIdx || 0) * nz + pz) * ny + py) * nx + px] * host.dataSlope + host.dataInter;
         } else {
           const frame = host.currentSlices[axis];
           const geometry = host.getAxisGeometry(axis);
+          if (
+            frame &&
+            ((frame.index !== undefined && frame.index !== host.sliceIdx[axis]) ||
+              (frame.time !== undefined && frame.time !== host.timeIdx))
+          ) {
+            coordEl.textContent = 'Loading…';
+            return;
+          }
           if (frame) {
             const sx = Math.max(
               0,
               Math.min(
                 frame.width - 1,
-                Math.floor((px / Math.max(1, geometry.width - 1)) * Math.max(1, frame.width - 1)),
+                Math.round(
+                  ((axis === 'sagittal' ? py : px) / Math.max(1, geometry.width - 1)) * Math.max(1, frame.width - 1),
+                ),
               ),
             );
             const syBase = axis === 'axial' ? py : pz;
@@ -1141,7 +1259,7 @@ export function setupInteraction(host: InteractionHost): void {
               0,
               Math.min(
                 frame.height - 1,
-                Math.floor((syBase / Math.max(1, geometry.height - 1)) * Math.max(1, frame.height - 1)),
+                Math.round((syBase / Math.max(1, geometry.height - 1)) * Math.max(1, frame.height - 1)),
               ),
             );
             val = frame.data[sy * frame.width + sx];

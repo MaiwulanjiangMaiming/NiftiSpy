@@ -21,6 +21,7 @@ function viewer(overrides = {}) {
     'setCurrentSlice', 'updateProgress', 'displayLoadedImage', 'withTimeout',
   ], {
     toFloat32Array: codec.toFloat32Array, sliceHasSignal: codec.sliceHasSignal,
+    timeIdx:0,measureClickPending:null,measureDragStart:null,isAbortError:e=>e.name==='AbortError',
     images: [image()], activeImageIdx: 0, header: null, volumeData: null,
     fullVolumeLoaded: false, fileName: 'remote.nii.gz', fileUrl: 'http://localhost/file/1',
     directUrl: '', dataSlope: 1, dataInter: 0, globalMin: 0, globalMax: 1,

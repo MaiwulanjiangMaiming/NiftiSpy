@@ -18,7 +18,14 @@ interface RoiMeasurement {
   y2: number;
   area: number;
 }
-export type Measurement = LineMeasurement | RoiMeasurement;
+export type Measurement = (LineMeasurement | RoiMeasurement) & {
+  image: object | undefined;
+  unit: string;
+  t: number;
+  slice: number;
+  /** Coordinates in the image rectangle before zoom, pan, and resize. */
+  uv: [number, number, number, number];
+};
 export function drawMeasurements(measurements: Measurement[], highContrast: boolean): void {
   for (const axis of ['axial', 'coronal', 'sagittal'] as const) {
     const measureCanvas = document.getElementById(`measure-${axis}`) as HTMLCanvasElement;
@@ -48,7 +55,7 @@ export function drawMeasurements(measurements: Measurement[], highContrast: bool
         ctx.font = highContrast ? 'bold 13px sans-serif' : '11px sans-serif';
         ctx.fillStyle = '#00ff00';
         ctx.textAlign = 'center';
-        ctx.fillText(`${m.distance.toFixed(2)} mm`, mx, my - 6);
+        ctx.fillText(`${m.distance.toFixed(2)} ${m.unit}`, mx, my - 6);
       } else {
         ctx.strokeStyle = '#ffff00';
         ctx.lineWidth = highContrast ? 3 : 2;
@@ -60,7 +67,7 @@ export function drawMeasurements(measurements: Measurement[], highContrast: bool
         ctx.font = highContrast ? 'bold 13px sans-serif' : '11px sans-serif';
         ctx.fillStyle = '#ffff00';
         ctx.textAlign = 'center';
-        ctx.fillText(`${m.area.toFixed(2)} mm²`, rx, ry - 6);
+        ctx.fillText(`${m.area.toFixed(2)} ${m.unit}²`, rx, ry - 6);
       }
     }
   }

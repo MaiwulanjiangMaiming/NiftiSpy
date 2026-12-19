@@ -1,98 +1,61 @@
 import type { NiiHeader } from '../nii-parser';
+import { determinant, voxelAffine, type Affine, type Point3 } from '../../src/nifti/affine';
 
-export function voxelToWorld(h: NiiHeader, vx: number, vy: number, vz: number): [number, number, number] {
-  if (h.sform_code !== 0) {
-    const wx = h.srow_x[0] * vx + h.srow_x[1] * vy + h.srow_x[2] * vz + h.srow_x[3];
-    const wy = h.srow_y[0] * vx + h.srow_y[1] * vy + h.srow_y[2] * vz + h.srow_y[3];
-    const wz = h.srow_z[0] * vx + h.srow_z[1] * vy + h.srow_z[2] * vz + h.srow_z[3];
-    return [wx, wy, wz];
-  }
-  if (h.qform_code !== 0) {
-    const a = Math.sqrt(1.0 + h.quatern_b * h.quatern_b + h.quatern_c * h.quatern_c + h.quatern_d * h.quatern_d);
-    const b = h.quatern_b / a,
-      c = h.quatern_c / a,
-      d = h.quatern_d / a;
-    const R = [
-      [a * a + b * b - c * c - d * d, 2 * b * c - 2 * a * d, 2 * b * d + 2 * a * c],
-      [2 * b * c + 2 * a * d, a * a + c * c - b * b - d * d, 2 * c * d - 2 * a * b],
-      [2 * b * d - 2 * a * c, 2 * c * d + 2 * a * b, a * a + d * d - b * b - c * c],
-    ];
-    const wx = h.dx * (R[0][0] * vx + R[0][1] * vy + R[0][2] * vz) + h.qoffset_x;
-    const wy = h.dy * (R[1][0] * vx + R[1][1] * vy + R[1][2] * vz) + h.qoffset_y;
-    const wz = h.dz * (R[2][0] * vx + R[2][1] * vy + R[2][2] * vz) + h.qoffset_z;
-    return [wx, wy, wz];
-  }
-  return [vx * h.dx, vy * h.dy, vz * h.dz];
+export { voxelAffine, spatialUnitToMm } from '../../src/nifti/affine';
+
+// A header describes a fixed grid. LOD grids and registration templates have
+// distinct headers. Cache both directions for the inner overlay sampling loop.
+const transforms = new WeakMap<NiiHeader, { forward: Affine; inverse: Affine }>();
+
+function geometry(h: NiiHeader) {
+  const cached = transforms.get(h);
+  if (cached) return cached;
+  const forward = voxelAffine(h);
+  const [a, b, c] = forward;
+  const det = determinant(forward);
+  const inverse = [
+    [b, c],
+    [c, a],
+    [a, b],
+  ].map(([u, v]) => [
+    (u[1] * v[2] - u[2] * v[1]) / det,
+    (u[2] * v[0] - u[0] * v[2]) / det,
+    (u[0] * v[1] - u[1] * v[0]) / det,
+  ]);
+  const rows = [0, 1, 2].map((i) => [inverse[0][i], inverse[1][i], inverse[2][i]]) as Affine;
+  for (const row of rows) row.push(-(row[0] * a[3] + row[1] * b[3] + row[2] * c[3]));
+  const result = { forward, inverse: rows };
+  transforms.set(h, result);
+  return result;
 }
 
-export function worldToVoxel(h: NiiHeader, wx: number, wy: number, wz: number): [number, number, number] {
-  if (h.sform_code !== 0) {
-    const m = [
-      [h.srow_x[0], h.srow_x[1], h.srow_x[2]],
-      [h.srow_y[0], h.srow_y[1], h.srow_y[2]],
-      [h.srow_z[0], h.srow_z[1], h.srow_z[2]],
-    ];
-    const off = [wx - h.srow_x[3], wy - h.srow_y[3], wz - h.srow_z[3]];
-    const det =
-      m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) -
-      m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) +
-      m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
-    if (Math.abs(det) > 1e-10) {
-      const invDet = 1 / det;
-      const vx =
-        invDet *
-        ((m[1][1] * m[2][2] - m[1][2] * m[2][1]) * off[0] -
-          (m[0][1] * m[2][2] - m[0][2] * m[2][1]) * off[1] +
-          (m[0][1] * m[1][2] - m[0][2] * m[1][1]) * off[2]);
-      const vy =
-        invDet *
-        (-(m[1][0] * m[2][2] - m[1][2] * m[2][0]) * off[0] +
-          (m[0][0] * m[2][2] - m[0][2] * m[2][0]) * off[1] -
-          (m[0][0] * m[1][2] - m[0][2] * m[1][0]) * off[2]);
-      const vz =
-        invDet *
-        ((m[1][0] * m[2][1] - m[1][1] * m[2][0]) * off[0] -
-          (m[0][0] * m[2][1] - m[0][1] * m[2][0]) * off[1] +
-          (m[0][0] * m[1][1] - m[0][1] * m[1][0]) * off[2]);
-      return [vx, vy, vz];
-    }
-  }
-  if (h.qform_code !== 0) {
-    const a = Math.sqrt(1.0 + h.quatern_b * h.quatern_b + h.quatern_c * h.quatern_c + h.quatern_d * h.quatern_d);
-    const b = h.quatern_b / a,
-      c = h.quatern_c / a,
-      d = h.quatern_d / a;
-    const R = [
-      [a * a + b * b - c * c - d * d, 2 * b * c - 2 * a * d, 2 * b * d + 2 * a * c],
-      [2 * b * c + 2 * a * d, a * a + c * c - b * b - d * d, 2 * c * d - 2 * a * b],
-      [2 * b * d - 2 * a * c, 2 * c * d + 2 * a * b, a * a + d * d - b * b - c * c],
-    ];
-    const qx = wx - h.qoffset_x;
-    const qy = wy - h.qoffset_y;
-    const qz = wz - h.qoffset_z;
-    const det =
-      R[0][0] * (R[1][1] * R[2][2] - R[1][2] * R[2][1]) -
-      R[0][1] * (R[1][0] * R[2][2] - R[1][2] * R[2][0]) +
-      R[0][2] * (R[1][0] * R[2][1] - R[1][1] * R[2][0]);
-    if (Math.abs(det) > 1e-10) {
-      const invDet = 1 / det;
-      const rx =
-        invDet *
-        ((R[1][1] * R[2][2] - R[1][2] * R[2][1]) * qx -
-          (R[0][1] * R[2][2] - R[0][2] * R[2][1]) * qy +
-          (R[0][1] * R[1][2] - R[0][2] * R[1][1]) * qz);
-      const ry =
-        invDet *
-        (-(R[1][0] * R[2][2] - R[1][2] * R[2][0]) * qx +
-          (R[0][0] * R[2][2] - R[0][2] * R[2][0]) * qy -
-          (R[0][0] * R[1][2] - R[0][2] * R[1][0]) * qz);
-      const rz =
-        invDet *
-        ((R[1][0] * R[2][1] - R[1][1] * R[2][0]) * qx -
-          (R[0][0] * R[2][1] - R[0][1] * R[2][0]) * qy +
-          (R[0][0] * R[1][1] - R[0][1] * R[1][0]) * qz);
-      return [rx / h.dx, ry / h.dy, rz / h.dz];
-    }
-  }
-  return [wx / h.dx, wy / h.dy, wz / h.dz];
+function apply([a, b, c]: Affine, x: number, y: number, z: number): Point3 {
+  return [
+    a[0] * x + a[1] * y + a[2] * z + a[3],
+    b[0] * x + b[1] * y + b[2] * z + b[3],
+    c[0] * x + c[1] * y + c[2] * z + c[3],
+  ];
+}
+
+/** Coordinates in millimetres when the header specifies spatial units. */
+export function voxelToWorld(h: NiiHeader, vx: number, vy: number, vz: number): Point3 {
+  return apply(geometry(h).forward, vx, vy, vz);
+}
+
+export function worldToVoxel(h: NiiHeader, wx: number, wy: number, wz: number): Point3 {
+  return apply(geometry(h).inverse, wx, wy, wz);
+}
+
+/** Physical vector traced by one step along the selected voxel axis. */
+export function voxelDirection(h: NiiHeader, axis: 0 | 1 | 2): Point3 {
+  const [x, y, z] = geometry(h).forward;
+  return [x[axis], y[axis], z[axis]];
+}
+
+/** Area spanned by two adjacent edges, including through-plane rotation and shear. */
+export function voxelRectangleArea(h: NiiHeader, p0: Point3, p1: Point3, p2: Point3): number {
+  const origin = voxelToWorld(h, ...p0);
+  const a = voxelToWorld(h, ...p1).map((v, i) => v - origin[i]);
+  const b = voxelToWorld(h, ...p2).map((v, i) => v - origin[i]);
+  return Math.hypot(a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]);
 }

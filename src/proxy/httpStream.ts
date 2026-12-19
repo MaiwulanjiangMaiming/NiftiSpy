@@ -1,3 +1,4 @@
+import { localFilePath } from './types';
 import * as http from 'http';
 import * as https from 'https';
 import * as fs from 'fs';
@@ -79,7 +80,7 @@ export async function handleFile(
   const totalSize = entry.size!;
 
   if (rangeHeader) {
-    const m = rangeHeader.match(/bytes=(\d+)-(\d*)/);
+    const m = rangeHeader.match(/^bytes=(\d+)-(\d*)$/);
     if (!m) {
       res.writeHead(416, { 'Content-Range': `bytes */${totalSize}` });
       res.end();
@@ -87,9 +88,14 @@ export async function handleFile(
     }
     const start = parseInt(m[1]);
     const end = m[2] ? Math.min(parseInt(m[2]), totalSize - 1) : totalSize - 1;
+    if (!Number.isSafeInteger(start) || start > end) {
+      res.writeHead(416, { 'Content-Range': `bytes */${totalSize}` });
+      res.end();
+      return;
+    }
     const chunkSize = end - start + 1;
 
-    const fsPath = fileUri.fsPath;
+    const fsPath = localFilePath(fileUri);
     if (fsPath) {
       res.writeHead(206, {
         'Content-Range': `bytes ${start}-${end}/${totalSize}`,
@@ -101,10 +107,11 @@ export async function handleFile(
       await pipeLocalFile(req, res, stream, background, ctx);
     } else {
       entry.lastAccess = Date.now();
-      if (!entry.dataCache) {
-        entry.dataCache = await vscode.workspace.fs.readFile(fileUri);
-      }
-      const chunk = entry.dataCache.slice(start, end + 1);
+      // dataCache contains decoded bytes. The file endpoint always sends
+      // the original container, including a virtual provider's gzip stream.
+      const bytes =
+        entry.dataCache && !/\.gz$/i.test(fileUri.path) ? entry.dataCache : await vscode.workspace.fs.readFile(fileUri);
+      const chunk = bytes.subarray(start, end + 1);
       res.writeHead(206, {
         'Content-Range': `bytes ${start}-${end}/${totalSize}`,
         'Content-Length': chunkSize,
@@ -114,7 +121,7 @@ export async function handleFile(
       res.end(Buffer.from(chunk));
     }
   } else {
-    const fsPath = fileUri.fsPath;
+    const fsPath = localFilePath(fileUri);
     // Never re-compress an already-compressed payload: gzip-of-gzip wastes
     // server CPU (~2-5s per 100MB) with zero size benefit, and browsers
     // cannot skip Accept-Encoding on fetch() (it is a forbidden header).
@@ -140,10 +147,9 @@ export async function handleFile(
       await pipeLocalFile(req, res, gzip, background, ctx, stream);
     } else {
       entry.lastAccess = Date.now();
-      if (!entry.dataCache) {
-        entry.dataCache = await vscode.workspace.fs.readFile(fileUri);
-      }
-      compressResponse(Buffer.from(entry.dataCache), req, res, 'application/octet-stream', {
+      const bytes =
+        entry.dataCache && !isAlreadyCompressed ? entry.dataCache : await vscode.workspace.fs.readFile(fileUri);
+      compressResponse(Buffer.from(bytes), req, res, 'application/octet-stream', {
         'Accept-Ranges': 'bytes',
       });
     }
@@ -189,9 +195,13 @@ export function pipeLocalFile(
     const handle = { destroy, background };
     ctx.inflightFileStreams.add(handle);
     req.on('close', destroy);
-    stream.on('error', finish);
+    stream.on('error', destroy);
+    if (extra instanceof fs.ReadStream) extra.once('error', destroy);
     res.on('finish', finish);
-    res.on('close', finish);
+    res.once('close', () => {
+      if (!res.writableEnded) destroy();
+      else finish();
+    });
     stream.pipe(res);
   });
 }
@@ -212,10 +222,13 @@ export function trackHttpAbort(
   const handle = { destroy, background };
   ctx.inflightFileStreams.add(handle);
   clientReq?.on('close', destroy);
-  return () => ctx.inflightFileStreams.delete(handle);
+  return () => {
+    clientReq?.removeListener('close', destroy);
+    ctx.inflightFileStreams.delete(handle);
+  };
 }
 
-export function getHttpRemoteSize(url: string, ctx: HttpStreamContext): Promise<number> {
+export function getHttpRemoteSize(url: string, ctx: HttpStreamContext, signal?: AbortSignal): Promise<number> {
   const cached = ctx.remoteSizeCache.get(url);
   if (cached !== undefined) return Promise.resolve(cached);
 
@@ -226,12 +239,13 @@ export function getHttpRemoteSize(url: string, ctx: HttpStreamContext): Promise<
       port: parsed.port || (parsed.protocol === 'https:' ? 443 : 80),
       path: parsed.pathname + parsed.search,
       method: 'HEAD',
+      signal,
       agent: getAgentForUrl(url),
     };
     const mod = parsed.protocol === 'https:' ? https : http;
     const request = mod.request(options, (response: http.IncomingMessage) => {
       const contentLength = parseInt(headerValue(response.headers['content-length']) || '0', 10);
-      if (contentLength > 0) {
+      if (response.statusCode === 200 && contentLength > 0 && Number.isSafeInteger(contentLength)) {
         ctx.remoteSizeCache.set(url, contentLength);
         resolve(contentLength);
       } else {
@@ -273,6 +287,23 @@ export function streamHttpRangeToResponse(
       if (response.statusCode === 206 || response.statusCode === 200) {
         const contentRange = headerValue(response.headers['content-range']);
         const contentLength = parseInt(headerValue(response.headers['content-length']) || '0', 10);
+
+        const want = /^bytes=(\d+)-(\d*)$/.exec(rangeHeader);
+        const actual = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(contentRange || '');
+        if (
+          !want ||
+          (response.statusCode === 206
+            ? !actual ||
+              Number(actual[1]) !== Number(want[1]) ||
+              Number(actual[2]) !== Math.min(Number(want[2] || Infinity), Number(actual[3]) - 1) ||
+              (!!contentLength && contentLength !== Number(actual[2]) - Number(actual[1]) + 1)
+            : Number(want[1]) !== 0)
+        ) {
+          untrack();
+          response.destroy();
+          reject(new Error('Mismatched HTTP range response'));
+          return;
+        }
 
         // Cache total size from Content-Range so subsequent requests
         // (and the HEAD path) don't need another round-trip.
@@ -400,7 +431,9 @@ export async function downloadHttpFileInChunks(
   const MAX_CONCURRENT = 32; // match agent maxSockets for full utilization
 
   if (totalSize <= CHUNK_SIZE) {
-    return readHttpPartial(url, 0, totalSize - 1, signal);
+    const data = await readHttpPartial(url, 0, totalSize - 1, signal);
+    if (data.length !== totalSize) throw new Error('Short HTTP download');
+    return data;
   }
 
   const ranges: { start: number; end: number }[] = [];
@@ -414,6 +447,8 @@ export async function downloadHttpFileInChunks(
   // allocation + memcpy per chunk (saves ~CHUNK_SIZE bytes of temp
   // memory and a full-copy per request).
   const result = Buffer.alloc(totalSize);
+  const controller = new AbortController();
+  const combined = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
   let running = 0;
   let nextIdx = 0;
   let poolError: Error | null = null;
@@ -424,12 +459,15 @@ export async function downloadHttpFileInChunks(
         const idx = nextIdx++;
         const { start, end } = ranges[idx];
         running++;
-        readHttpPartialInto(url, start, end, result, start, signal)
+        readHttpPartialInto(url, start, end, result, start, combined)
           .then(() => {
             if (poolError) return;
           })
           .catch((err) => {
-            if (!poolError) poolError = err;
+            if (!poolError) {
+              poolError = err;
+              controller.abort();
+            }
           })
           .finally(() => {
             running--;

@@ -2,7 +2,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { createHash } from 'crypto';
-import type { NiiHeader, NiiOrientation } from '../nifti/headerParser';
+import { detectOrientation, type NiiHeader } from '../nifti/headerParser';
 
 /** NIfTI datatype → bytes per voxel. */
 export const DATATYPE_BYTES: Record<number, number> = {
@@ -32,7 +32,8 @@ export interface HeaderSpec {
   inter?: number;
   sform?: number[][];
   descrip?: string;
-  orientation?: string;
+  /** NIfTI xyzt_units. Leave unknown unless the source specifies a unit. */
+  units?: number;
 }
 
 /** Build the exact NIfTI-shaped header consumed by the viewer/proxy. */
@@ -44,7 +45,10 @@ export function makeNiftiHeader(spec: HeaderSpec): NiiHeader {
   const dx = spec.dx || 1;
   const dy = spec.dy || 1;
   const dz = spec.dz || 1;
-  const bytes = DATATYPE_BYTES[spec.datatype] || 1;
+  const bytes = DATATYPE_BYTES[spec.datatype];
+  if (!bytes || !Number.isSafeInteger(nx * ny * nz * nt * bytes + spec.voxOffset) || spec.voxOffset < 0) {
+    throw new Error('invalid volume layout or byte count');
+  }
   const sform = spec.sform && spec.sform.length === 3 ? spec.sform : null;
 
   return {
@@ -83,8 +87,8 @@ export function makeNiftiHeader(spec: HeaderSpec): NiiHeader {
     srow_z: sform ? sform[2] : [0, 0, dz, 0],
     pixDims: [dx, dy, dz],
     descrip: (spec.descrip || '').slice(0, 80),
-    xyzt_units: 0,
-    orientation: (spec.orientation || 'RAS') as NiiOrientation,
+    xyzt_units: spec.units ?? 0,
+    orientation: sform ? detectOrientation(sform[0], sform[1], sform[2]) : 'unknown',
   };
 }
 
@@ -121,27 +125,50 @@ export async function readTextHeader(
   const bytes = await readRange(filePath, 0, Math.min(stat.size, maxBytes));
   const text = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('latin1');
   const match = marker.exec(text);
-  if (!match) throw new Error('unterminated text header');
-  return { text, dataStart: match.index + match[0].length };
+  if (!match) {
+    // Detached NRRD headers may terminate at EOF without a blank separator.
+    if (stat.size === bytes.length && /^NRRD\d{4}\r?\n/.test(text) && /^data\s*file\s*:\s*[^-\s]/im.test(text)) {
+      return { text, dataStart: bytes.length };
+    }
+    throw new Error('unterminated text header');
+  }
+  const dataStart = match.index + match[0].length;
+  // Binary payloads may contain arbitrary text resembling header fields.
+  return { text: text.slice(0, dataStart), dataStart };
 }
 
 let tempCounter = 0;
 
 /**
- * Reusable materialization cache for containers (npz/mgz/gzip NRRD/...).
- * Kept outside the per-editor temp dirs so reopening a file does not
- * re-inflate or byte-swap the whole volume again.
+ * Keep reusable raw files separate from editor-owned temporary volumes.
+ * A zero remote cache budget bypasses both reuse and publication of raw files.
  */
 const MATERIALIZED_DIR = path.join(os.tmpdir(), 'niftispy-materialized-cache');
 const MATERIALIZED_BUDGET = 2 * 1024 * 1024 * 1024;
 const MATERIALIZED_MIN_AGE_MS = 10 * 60 * 1000;
 let pruneScheduled = false;
+let materializedCacheEnabled = true;
+
+/** Applies to subsequent opens. Existing shared files may still serve other editors. */
+export function setMaterializedCacheEnabled(enabled: boolean): void {
+  materializedCacheEnabled = enabled;
+}
+
+function privateMode(st: fs.Stats): boolean {
+  return process.platform === 'win32' || (st.uid === process.getuid?.() && (st.mode & 0o077) === 0);
+}
+
+async function isPrivateCacheDirectory(): Promise<boolean> {
+  const st = await fs.promises.lstat(MATERIALIZED_DIR);
+  return st.isDirectory() && privateMode(st);
+}
 
 /** Identity of the source file(s) used as a materialization cache key. */
 export async function fileStamp(paths: string[]): Promise<string | null> {
+  if (!materializedCacheEnabled) return null;
   try {
     const stats = await Promise.all(paths.map((p) => fs.promises.stat(p)));
-    return stats.map((st) => `${st.size}:${st.mtimeMs}:${st.ctimeMs}:${st.ino || 0}`).join('|');
+    return stats.map((st) => `${st.dev}:${st.size}:${st.mtimeMs}:${st.ctimeMs}:${st.ino || 0}`).join('|');
   } catch {
     return null;
   }
@@ -158,32 +185,45 @@ export function tempFilesFor(file: string): string[] {
 
 /** Persist a materialized volume under a private temp directory (or cache). */
 export async function writeTempVolume(data: Uint8Array, cacheKey?: string): Promise<string> {
-  if (!cacheKey) {
+  if (!cacheKey || !materializedCacheEnabled || data.byteLength > MATERIALIZED_BUDGET) {
     const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'niftispy-'));
     const file = path.join(dir, `volume-${process.pid}-${tempCounter++}.raw`);
-    await fs.promises.writeFile(file, data);
-    return file;
+    try {
+      await fs.promises.writeFile(file, data, { mode: 0o600, flag: 'wx' });
+      return file;
+    } catch (err) {
+      await removeTempVolumes([file]);
+      throw err;
+    }
   }
 
   try {
     await fs.promises.mkdir(MATERIALIZED_DIR, { recursive: true, mode: 0o700 });
-    const name = createHash('sha1').update(cacheKey).digest('hex');
+    // mkdir's mode is ignored if a shared temporary directory already exists.
+    if (!(await isPrivateCacheDirectory())) return writeTempVolume(data);
+    const name = createHash('sha256').update(cacheKey).digest('hex');
     const file = path.join(MATERIALIZED_DIR, `${name}.raw`);
     try {
-      const st = await fs.promises.stat(file);
+      const st = await fs.promises.lstat(file);
+      if (!st.isFile() || !privateMode(st) || st.nlink !== 1) return writeTempVolume(data);
       if (st.size === data.byteLength) {
         // Touch so LRU keeps recently reopened volumes.
         await fs.promises.utimes(file, new Date(), new Date()).catch(() => {});
         scheduleMaterializedPrune();
         return file;
       }
-    } catch {
-      // Missing or stale: rewrite below.
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
     }
 
     const tmp = `${file}.${process.pid}.${tempCounter++}.tmp`;
+    const handle = await fs.promises.open(tmp, 'wx', 0o600);
     try {
-      await fs.promises.writeFile(tmp, data, { mode: 0o600 });
+      try {
+        await handle.writeFile(data);
+      } finally {
+        await handle.close();
+      }
       await fs.promises.rename(tmp, file);
     } catch (err) {
       await fs.promises.rm(tmp, { force: true }).catch(() => {});
@@ -209,13 +249,15 @@ function scheduleMaterializedPrune(): void {
 
 async function pruneMaterializedCache(): Promise<void> {
   try {
+    if (!materializedCacheEnabled || !(await isPrivateCacheDirectory())) return;
     const names = await fs.promises.readdir(MATERIALIZED_DIR);
     const entries: Array<{ file: string; size: number; mtimeMs: number }> = [];
     for (const name of names) {
-      if (!name.endsWith('.raw')) continue;
+      // Include files from older versions which used 40-character names.
+      if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})\.raw$/.test(name)) continue;
       const file = path.join(MATERIALIZED_DIR, name);
-      const st = await fs.promises.stat(file).catch(() => null);
-      if (st) entries.push({ file, size: st.size, mtimeMs: st.mtimeMs });
+      const st = await fs.promises.lstat(file).catch(() => null);
+      if (st?.isFile() && privateMode(st)) entries.push({ file, size: st.size, mtimeMs: st.mtimeMs });
     }
     let total = entries.reduce((sum, e) => sum + e.size, 0);
     if (total <= MATERIALIZED_BUDGET) return;
@@ -241,13 +283,12 @@ export async function removeTempVolumes(files: string[] | undefined): Promise<vo
     files.map(async (file) => {
       try {
         const dir = path.dirname(file);
-        if (dir === MATERIALIZED_DIR) {
-          // Shared cache: never delete the whole directory.
-          await fs.promises.rm(file, { force: true });
-        } else if (path.basename(dir).startsWith('niftispy-')) {
-          await fs.promises.rm(dir, { recursive: true, force: true });
-        } else {
-          await fs.promises.rm(file, { force: true });
+        // Shared artifacts are pruned centrally. Only remove our own file
+        // and its empty editor directory, never recursively remove siblings.
+        if (dir === MATERIALIZED_DIR) return;
+        await fs.promises.rm(file, { force: true });
+        if (path.basename(dir).startsWith('niftispy-') && path.dirname(dir) === os.tmpdir()) {
+          await fs.promises.rmdir(dir);
         }
       } catch {
         // temp cleanup must never fail the editor

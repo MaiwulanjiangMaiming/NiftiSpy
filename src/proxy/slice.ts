@@ -2,7 +2,7 @@ import * as http from 'http';
 import { compressResponse } from '../io/compression';
 import { GzipIndex } from '../io/gzipIndex';
 import { extractSliceFromGzipIndex, type GzipScanSession } from '../io/gzipScan';
-import { readHttpPartial, readLocalFilePartial } from '../io/fileReader';
+import { readHttpPartial, readLocalFilePartial, waitForRead } from '../io/fileReader';
 import { timepointByteOffset } from '../nifti/headerParser';
 import {
   extractAxialSliceFromRange,
@@ -13,7 +13,7 @@ import {
   sampleSlice,
 } from '../nifti/sliceExtractor';
 import type { NiiHeader } from '../nifti/headerParser';
-import { errorMessage } from '../errors';
+import { errorMessage, isAbortError } from '../errors';
 import type { FileEntry, RawSliceMeta } from './types';
 
 /** Per-entry slice cache bounds (server-side L2 behind the client cache). */
@@ -100,6 +100,17 @@ export async function handleSlice(
     if (!res.writableEnded) ac.abort();
   });
   try {
+    if (
+      timeIdx < 0 ||
+      !Number.isSafeInteger(timeIdx) ||
+      !Number.isSafeInteger(idx) ||
+      idx < 0 ||
+      (entry.headerCache && timeIdx >= (entry.headerCache.nt || 1))
+    ) {
+      res.writeHead(416);
+      res.end('Invalid slice or timepoint');
+      return;
+    }
     const cacheKey = `${entry.id}:${axis}:${idx}:${timeIdx}:${factor}${allowRaw ? '' : ':f32'}`;
     const cached = entry.sliceCache?.get(cacheKey);
     if (cached) {
@@ -116,8 +127,7 @@ export async function handleSlice(
 
     const headerFs = host.headerPath(entry);
     const dataFs = entry.unpackPath || host.dataPath(entry);
-    const isGzip =
-      !entry.unpackPath && (dataFs ? dataFs.endsWith('.gz') : (entry.dataUri || entry.uri).toString().endsWith('.gz'));
+    const isGzip = !entry.unpackPath && /\.gz(?:$|[?#])/i.test(dataFs || (entry.dataUri || entry.uri).toString());
 
     const reply = (slice: Float32Array, sampled = false) => {
       if (ac.signal.aborted) return;
@@ -188,7 +198,8 @@ export async function handleSlice(
     if (dataFs && isGzip) {
       const session = host.ensureGzipScan(entry);
       if (!entry.gzipIndex && session) {
-        const built = await session.done;
+        const built = await waitForRead(session.done, ac.signal);
+        if (ac.signal.aborted) return;
         if (built) entry.gzipIndex = built;
         if (session.unpackPath) entry.unpackPath = session.unpackPath;
       }
@@ -200,7 +211,7 @@ export async function handleSlice(
 
     if (dataFs && isGzip && entry.gzipIndex) {
       if (!entry.headerCache) {
-        const headerBytes = await GzipIndex.readRange(dataFs, entry.gzipIndex, 0, 544);
+        const headerBytes = await GzipIndex.readRange(dataFs, entry.gzipIndex, 0, 544, ac.signal);
         const header = host.parseEntryHeader(entry, headerBytes);
         if (!header) {
           res.writeHead(500);
@@ -226,8 +237,9 @@ export async function handleSlice(
         }
         reply(slice);
         return;
-      } catch {
-        // fall through to full decompression path
+      } catch (err) {
+        // A cancelled slice must never trigger a full-volume inflate.
+        if (ac.signal.aborted || isAbortError(err)) throw err;
       }
     }
 
@@ -243,7 +255,7 @@ export async function handleSlice(
       if (!entry.headerCache) {
         try {
           const headerUri = entry.uri.toString();
-          const headerBytes = await readHttpPartial(headerUri, 0, 543);
+          const headerBytes = await readHttpPartial(headerUri, 0, 543, ac.signal);
           const header = host.parseEntryHeader(entry, headerBytes);
           if (!header) {
             res.writeHead(500);
@@ -259,13 +271,18 @@ export async function handleSlice(
       }
       const header = entry.headerCache;
       const { nx, ny, voxOffset, bytesPerVoxel } = header;
+      if (timeIdx >= (header.nt || 1) || (axis === 'axial' && idx >= header.nz)) {
+        res.writeHead(416);
+        res.end('Invalid slice or timepoint');
+        return;
+      }
       const tOff = timepointByteOffset(header, timeIdx);
 
       try {
         if (axis === 'axial') {
           const sliceStart = voxOffset + tOff + idx * nx * ny * bytesPerVoxel;
           const sliceEnd = sliceStart + nx * ny * bytesPerVoxel - 1;
-          const sliceBytes = await readHttpPartial(uriStr, sliceStart, sliceEnd);
+          const sliceBytes = await readHttpPartial(uriStr, sliceStart, sliceEnd, ac.signal);
           reply(extractAxialSliceFromRange(sliceBytes, header));
           return;
         }
@@ -275,7 +292,7 @@ export async function handleSlice(
         // massive round-trip overhead on remote files. Instead, fetch the
         // full volume once using parallel chunked ranges and extract locally.
         // Subsequent slice requests are then served from entry.dataCache.
-        const { rawData } = await host.loadFileData(entry);
+        const { rawData } = await host.loadFileData(entry, ac.signal);
         const slice = extractSingleSlice(rawData, header, axis, idx, timeIdx);
         if (!slice) {
           res.writeHead(404);
@@ -291,7 +308,10 @@ export async function handleSlice(
       }
     }
 
-    const { rawData, header } = await host.loadFileData(entry);
+    // loadFileData tracks each reader so cancellation cannot abort a sibling.
+    if (ac.signal.aborted) return;
+    const { rawData, header } = await host.loadFileData(entry, ac.signal);
+    if (ac.signal.aborted) return;
     if (!header) {
       res.writeHead(500);
       res.end('No header');
@@ -307,6 +327,7 @@ export async function handleSlice(
 
     reply(slice);
   } catch (err) {
+    if (ac.signal.aborted) return;
     res.writeHead(500);
     res.end(errorMessage(err));
   }
@@ -319,6 +340,10 @@ export async function handleLOD(
   req: http.IncomingMessage,
   host: SliceHost,
 ): Promise<void> {
+  const ac = new AbortController();
+  res.once('close', () => {
+    if (!res.writableEnded) ac.abort();
+  });
   try {
     const cached = entry.lodCache?.get(level);
     if (cached) {
@@ -327,7 +352,7 @@ export async function handleLOD(
       return;
     }
 
-    const { rawData, header } = await host.loadFileData(entry);
+    const { rawData, header } = await host.loadFileData(entry, ac.signal);
     if (!header) {
       res.writeHead(500);
       res.end('No header');
@@ -352,6 +377,7 @@ export async function handleLOD(
     const result = { header: lodHeader, axial: Array.from(downsampled.data) };
     compressResponse(Buffer.from(JSON.stringify(result)), req, res, 'application/json');
   } catch (err) {
+    if (ac.signal.aborted) return;
     res.writeHead(500);
     res.end(errorMessage(err));
   }

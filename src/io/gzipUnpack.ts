@@ -48,7 +48,11 @@ export async function gzipCacheIdentity(
   const st = await fs.promises.stat(real);
   const identity = JSON.stringify([os.hostname(), real, st.dev, st.ino, st.size, st.mtimeMs, st.ctimeMs]);
   const key = createHash('sha256').update(identity).digest('hex');
-  return { key, identity, output: path.join(directory || path.join(os.tmpdir(), 'niftispy-cache-v2'), key + '.nii') };
+  return {
+    key,
+    identity: key,
+    output: path.join(directory || path.join(os.tmpdir(), 'niftispy-cache-v2'), key + '.nii'),
+  };
 }
 
 async function reserve(output: string, bytes: number, budget: number): Promise<boolean> {
@@ -106,6 +110,7 @@ async function reserve(output: string, bytes: number, budget: number): Promise<b
 /** Native streaming inflate into an atomic, identity-validated, quota-bound seekable cache. */
 export async function unpackGzipToCache(gzPath: string, options: GzipCacheOptions = {}): Promise<string | null> {
   if (options.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+  if (options.budgetBytes !== undefined && options.budgetBytes <= 0) return null;
   const info = await gzipCacheIdentity(gzPath, options.directory);
   let job = inflight.get(info.output);
   if (job?.controller.signal.aborted) {
@@ -167,6 +172,18 @@ async function build(
   const { output, identity } = info;
   const budget = options.budgetBytes ?? DEFAULT_BUDGET;
   if (budget <= 0) return null;
+  try {
+    const dir = path.dirname(output);
+    await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
+    const stat = await fs.promises.lstat(dir);
+    if (
+      !stat.isDirectory() ||
+      (process.platform !== 'win32' && (stat.uid !== process.getuid?.() || (stat.mode & 0o077) !== 0))
+    )
+      return null;
+  } catch {
+    return null;
+  }
   try {
     const meta = JSON.parse(await fs.promises.readFile(output + '.json', 'utf8'));
     const st = await fs.promises.stat(output);

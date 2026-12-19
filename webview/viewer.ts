@@ -1,8 +1,10 @@
+import { RelayTransfer, type RelayChunk } from './viewer/relayTransfer';
+import { volumeView, volumeLayout } from '../src/nifti/voxelData';
 import { NiiHeader, DATATYPE_NAMES, parseNiiHeader } from './nii-parser';
 import { errorMessage, isAbortError } from '../src/errors';
 import type { Axis, TypedArray, VolumeImage } from './viewer/types';
 import { toGpuTypedArray } from './viewer/types';
-import { RegistrationController } from './viewer/registration';
+import { RegistrationController, matchesAlignmentReference } from './viewer/registration';
 import { CompareRenderer } from './viewer/compareRenderer';
 import { WebGPURenderer } from './webgpuRenderer';
 import { WebGLRenderer } from './viewer/webglRenderer';
@@ -19,9 +21,10 @@ import {
   planHostPrefetch,
   type HostSlicePayload,
 } from './viewer/hostSlices';
-import { voxelToWorld, worldToVoxel } from './viewer/geometry';
+import { spatialLabel } from './viewer/spatialUnits';
+import { voxelToWorld, worldToVoxel, spatialUnitToMm, voxelRectangleArea } from './viewer/geometry';
 import {
-  getAnatomicalAxisDir,
+  getHeaderAxisDir,
   computeOrientationFromSform,
   computeOrientationFromQform,
   computeFlipsForHeader,
@@ -52,6 +55,8 @@ declare function acquireVsCodeApi(): VsCodeApi;
 const vscode = acquireVsCodeApi();
 
 interface SliceFrame {
+  index: number;
+  time: number;
   data: Float32Array;
   width: number;
   height: number;
@@ -118,6 +123,7 @@ interface CacheStatsMessage {
 }
 
 interface CachedVolumeMessage {
+  loadId?: string;
   header: NiiHeader;
   globalMin: number;
   globalMax: number;
@@ -132,19 +138,7 @@ interface CachedVolumeMessage {
   perfVoxelBytes?: number;
 }
 
-interface ChunkedVolumeMessage {
-  chunk: ArrayBuffer;
-  index: number;
-  total: number;
-  isGzip: boolean;
-  fileName: string;
-  fileSize: number;
-  validationToken: string;
-  perfExtTiming?: Record<string, unknown>;
-}
-
-interface CompressedVolumeMessage {
-  compressedData: ArrayBuffer;
+interface ChunkedVolumeMessage extends RelayChunk {
   perfExtTiming?: Record<string, unknown>;
 }
 
@@ -181,6 +175,7 @@ let volumeData:
   | Float32Array
   | Float64Array
   | null = null;
+let sharedVolumeSource: TypedArray | null = null;
 let sharedVolumeBuffer: SharedArrayBuffer | null = null;
 let offscreenCanvas2D: HTMLCanvasElement | null = null;
 let sabAvailable = false;
@@ -238,7 +233,7 @@ const sliceIdx = { axial: 0, coronal: 0, sagittal: 0 };
 let timeIdx = 0;
 let windowWidth = 1.0;
 let windowLevel = 0.5;
-let pendingAddImageIdx = -1;
+
 let overlayOpacity = 0.5;
 type CompareLayout = 'overlay' | 'sideBySide';
 let compareLayout: CompareLayout = 'overlay';
@@ -251,7 +246,11 @@ function cmpImg(which: 0 | 1): VolumeImage | null {
   if (images.length === 0) return null;
   const a = Math.min(compareIdxA, images.length - 1);
   const b = Math.min(compareIdxB, images.length - 1);
-  return images[which === 0 ? a : b] || null;
+  const img = images[which === 0 ? a : b];
+  if (!img) return null;
+  // A transform only applies to the reference grid used for that registration.
+  if (which === 1 && img.align && !matchesAlignmentReference(img, images[a])) return { ...img, align: undefined };
+  return img;
 }
 let colormap = 'gray';
 let fileUrl = '';
@@ -370,7 +369,7 @@ const currentLOD: Record<Axis, number> = { axial: 2, coronal: 2, sagittal: 2 };
 let enableLOD = true;
 let lodUpgradeTimer: number | null = null;
 let lastScrollTime = 0;
-let remotePreviewStartedAt = 0;
+
 let remotePreviewToken = '';
 // Progressive orthogonal previews are compressed asynchronously; a later
 // frame can finish decoding first. Only the newest sequence may paint.
@@ -475,6 +474,7 @@ let scheduledActiveIndex: number | null = null;
 
 // Per-axis AbortController for cancelling stale slice requests
 const sliceAbortControllers = new Map<Axis, AbortController>();
+const interactiveAxes = new Set<Axis>();
 
 const currentSlices: Record<Axis, SliceFrame | null> = {
   axial: null,
@@ -562,6 +562,8 @@ function requestDiskCacheStats(): void {
 
 function publishPerfMonitor() {
   win.__niftiPerf = {
+    renderBackend,
+    glAxes: Object.values(glRenderers).filter((r) => r?.isReady()).length,
     previewLoads: [...perfMonitor.previewLoads],
     fullLoads: [...perfMonitor.fullLoads],
     sliceTimings: [...perfMonitor.sliceTimings],
@@ -602,7 +604,6 @@ const workerRequests = new Map<
   { worker: Worker; resolve: (value: unknown) => void; reject: (reason?: unknown) => void }
 >();
 const sliceQualityTimers: Partial<Record<Axis, number>> = {};
-let workerStreamListener: ((message: WorkerStreamMessage) => void) | null = null;
 
 // Row-major 3x3 identity for the MIP virtual trackball (see computeMIP).
 const MIP_IDENTITY: number[] = [1, 0, 0, 0, 1, 0, 0, 0, 1];
@@ -647,26 +648,8 @@ function detectBestRenderBackendSync(): RenderBackend {
 }
 
 function applyRenderBackend(configValue: string): void {
-  if (configValue === 'auto') {
-    // Synchronous detection — ensures renderBackend is set before first render
-    renderBackend = detectBestRenderBackendSync();
-    // NOTE: the former async "upgrade" to renderBackend='webgpu' was removed.
-    // The WebGPU slice path is fundamentally broken for integer volumes:
-    //  1. it uploads them as r16sint/r8sint textures, but the WGSL shader
-    //     declares texture_3d<f32> + textureSample — integer textures cannot
-    //     be sampled by textureSample, so every draw fails validation and
-    //     nothing renders (white viewport);
-    //  2. writeTexture bytesPerRow must be 256-aligned (nx*4 rarely is);
-    //  3. r32float linear sampling needs the optional 'float32-filterable'
-    //     feature;
-    //  4. the shader never applies slope/inter.
-    // Slice rendering stays on WebGL2 (R32F/R16I/... + isampler3D variants),
-    // which is equally fast for slice views.
-  } else if (configValue === 'webgl') {
-    renderBackend = detectBestRenderBackendSync();
-  } else {
-    renderBackend = 'canvas2d';
-  }
+  // Only explicit WebGL opts in. Keep diagnostics and prefetch consistent with the active painter.
+  renderBackend = configValue === 'webgl' ? detectBestRenderBackendSync() : 'canvas2d';
 }
 
 applyRenderBackend('auto');
@@ -844,8 +827,9 @@ function canvasToVoxel(axis: Axis, cx: number, cy: number): [number, number, num
   ch *= vs.zoom;
   const imgLeft = (dw - cw) / 2 + vs.panX;
   const imgTop = (dh - ch) / 2 + vs.panY;
-  const nx_c = (cx - imgLeft) / cw;
-  const ny_c = (cy - imgTop) / ch;
+  const flips = viewFlips[axis];
+  const nx_c = flips?.flipX ? 1 - (cx - imgLeft) / cw : (cx - imgLeft) / cw;
+  const ny_c = flips?.flipY ? 1 - (cy - imgTop) / ch : (cy - imgTop) / ch;
   if (nx_c < 0 || nx_c > 1 || ny_c < 0 || ny_c > 1) return null;
   if (axis === 'axial') return [nx_c * nx, (1 - ny_c) * ny, sliceIdx.axial];
   if (axis === 'coronal') return [nx_c * nx, sliceIdx.coronal, (1 - ny_c) * nz];
@@ -867,17 +851,40 @@ function computeRoiArea(axis: Axis, x1: number, y1: number, x2: number, y2: numb
   const v1 = canvasToVoxel(axis, x1, y1);
   const v2 = canvasToVoxel(axis, x2, y2);
   if (!v1 || !v2) return 0;
-  const [wx1, wy1, wz1] = voxelToWorld(header, v1[0], v1[1], v1[2]);
-  const [wx2, wy2, wz2] = voxelToWorld(header, v2[0], v2[1], v2[2]);
-  // For ROI, area is computed in the plane of the view
-  if (axis === 'axial') return Math.abs(wx2 - wx1) * Math.abs(wy2 - wy1);
-  if (axis === 'coronal') return Math.abs(wx2 - wx1) * Math.abs(wz2 - wz1);
-  return Math.abs(wy2 - wy1) * Math.abs(wz2 - wz1);
+  const vx = canvasToVoxel(axis, x2, y1);
+  const vy = canvasToVoxel(axis, x1, y2);
+  return vx && vy ? voxelRectangleArea(header, v1, vx, vy) : 0;
+}
+
+function paintMeasurements(): void {
+  if (!header || compareMode) {
+    drawMeasurements([], highContrastPreferred);
+    return;
+  }
+  const { nx, ny, nz, dx, dy, dz } = header;
+  const visible: Measurement[] = [];
+  for (const m of measurements) {
+    const axis = m.axis;
+    if (m.image !== images[activeImageIdx]?.header || m.t !== timeIdx || m.slice !== sliceIdx[axis]) continue;
+    const container = canvases[axis].parentElement!;
+    const vs = viewState[axis],
+      dw = container.clientWidth,
+      dh = container.clientHeight;
+    const ar = (axis === 'sagittal' ? ny * dy : nx * dx) / (axis === 'axial' ? ny * dy : nz * dz);
+    const cw = Math.min(dw, dh * ar) * vs.zoom,
+      ch = cw / ar;
+    const left = (dw - cw) / 2 + vs.panX,
+      top = (dh - ch) / 2 + vs.panY;
+    const [u1, v1, u2, v2] = m.uv;
+    visible.push({ ...m, x1: left + u1 * cw, y1: top + v1 * ch, x2: left + u2 * cw, y2: top + v2 * ch });
+  }
+  drawMeasurements(visible, highContrastPreferred);
 }
 
 function clearMeasurements(): void {
+  measureClickPending = measureDragStart = null;
   measurements.length = 0;
-  drawMeasurements(measurements, highContrastPreferred);
+  paintMeasurements();
 }
 
 // --- Accessibility ---
@@ -927,6 +934,7 @@ const compareRenderer = new CompareRenderer({
   getImages: () => images,
   getImage: (which) => cmpImg(which),
   getSliceIdx: () => sliceIdx,
+  getTimeIdx: () => timeIdx,
   getLayout: () => compareLayout,
   getOverlayOpacity: () => overlayOpacity,
   getCanvases: () => canvases,
@@ -962,6 +970,11 @@ const SLICE_REQUEST_TIMEOUT_MS = 15_000;
 type WorkerPayload = Record<string, unknown> & { signal?: AbortSignal };
 
 class SliceWorkerPool {
+  static identity: Record<string, unknown> | null = null;
+  private attach(worker: Worker) {
+    attachWorkerRouter(worker);
+    if (SliceWorkerPool.identity) worker.postMessage(SliceWorkerPool.identity);
+  }
   private workers: Worker[] = [];
   private idle: Worker[] = [];
   private maxSize: number;
@@ -978,7 +991,7 @@ class SliceWorkerPool {
     const initialSize = Math.min(this.maxSize, 3);
     for (let i = 0; i < initialSize; i++) {
       const w = new Worker(this.blobUrl);
-      attachWorkerRouter(w);
+      this.attach(w);
       this.workers.push(w);
       this.idle.push(w);
     }
@@ -992,7 +1005,7 @@ class SliceWorkerPool {
         this.exec(idleWorker, payload, resolveUnknown, reject);
       } else if (this.workers.length < this.maxSize) {
         const w = new Worker(this.blobUrl!);
-        attachWorkerRouter(w);
+        this.attach(w);
         this.workers.push(w);
         this.exec(w, payload, resolveUnknown, reject);
       } else {
@@ -1081,20 +1094,13 @@ class SliceWorkerPool {
     }
     if (this.terminated || !this.blobUrl || this.workers.length >= this.maxSize) return;
     const replacement = new Worker(this.blobUrl);
-    attachWorkerRouter(replacement);
+    this.attach(replacement);
     this.workers.push(replacement);
     this.release(replacement);
   }
 
   broadcast(message: Record<string, unknown>): void {
     for (const w of this.workers) w.postMessage(message);
-  }
-
-  /** Send a message to only the first worker — avoids duplicate downloads
-   *  when loading a volume (broadcast would make every worker fetch the
-   *  same file simultaneously, wasting 2/3 of bandwidth). */
-  sendToFirst(message: Record<string, unknown>): void {
-    if (this.workers.length > 0) this.workers[0].postMessage(message);
   }
 
   terminate(): void {
@@ -1174,15 +1180,6 @@ function attachWorkerRouter(worker: Worker) {
       else pending.resolve(msg);
       return;
     }
-    if (
-      msg?.type === 'progress' ||
-      msg?.type === 'preview' ||
-      msg?.type === 'previewVolume' ||
-      msg?.type === 'volume' ||
-      msg?.type === 'error'
-    ) {
-      workerStreamListener?.(msg);
-    }
   };
   // Worker crash recovery
   worker.onerror = (e: ErrorEvent) => {
@@ -1227,6 +1224,11 @@ async function ensureAllSliceWorkers(): Promise<void> {
 }
 
 function broadcastToSliceWorkers(message: Record<string, unknown>): void {
+  if (message.type === 'setFileHash') {
+    SliceWorkerPool.identity = message;
+    sharedVolumeSource = null;
+    sharedVolumeBuffer = null;
+  }
   if (slicePool) slicePool.broadcast(message);
   for (const worker of sliceWorkers) {
     if (worker) worker.postMessage(message);
@@ -1366,15 +1368,19 @@ function evictInactiveImageData(preferredIndices: number[] = []) {
 }
 
 function tryUploadVolume3D() {
-  if (!volumeData || !header) return;
+  if (!volumeData || !header) {
+    volumeRaycaster?.clearVolume();
+    return;
+  }
   const { nx, ny, nz } = header;
   const n = nx * ny * nz;
-  const estimatedBytes = n * volumeData.BYTES_PER_ELEMENT;
+  const estimatedBytes = n * Math.max(4, volumeData.BYTES_PER_ELEMENT);
 
   // Skip 3D texture upload if volume exceeds 1GB to prevent GPU OOM
   const VOLUME_3D_MAX_BYTES = 1 * 1024 * 1024 * 1024; // 1GB
   const skipVolume3D = estimatedBytes > VOLUME_3D_MAX_BYTES;
   if (skipVolume3D) {
+    volumeRaycaster?.clearVolume();
     console.log(
       `[NiftiSpy] Skipping 3D texture upload: volume size ${(estimatedBytes / (1024 * 1024)).toFixed(0)}MB exceeds 1GB limit`,
     );
@@ -1382,7 +1388,10 @@ function tryUploadVolume3D() {
 
   // Upload native typed array directly — no CPU-side float32 conversion.
   // WebGL2 auto-converts integer types to float in the texture (R32F internal).
-  sharedVolumeBuffer = createSharedVolumeBuffer(volumeData);
+  if (sharedVolumeSource !== volumeData) {
+    sharedVolumeBuffer = slicePool ? createSharedVolumeBuffer(volumeData) : null;
+    sharedVolumeSource = sharedVolumeBuffer ? volumeData : null;
+  }
   if (sharedVolumeBuffer) {
     broadcastToSliceWorkers({
       type: 'sharedVolume',
@@ -1396,9 +1405,14 @@ function tryUploadVolume3D() {
     });
   }
 
-  if (!skipVolume3D) {
-    // Convert Float64 to Float32 for GPU upload (extremely rare datatype)
-    const gpuData = toGpuTypedArray(volumeData);
+  // Apply scale/intercept before narrowing doubles or high-bit integers in extractSlice.
+  if (
+    !skipVolume3D &&
+    renderBackend === 'webgl3d' &&
+    perfProfile.gpuAvailable &&
+    !(volumeData instanceof Float64Array || volumeData instanceof Int32Array || volumeData instanceof Uint32Array)
+  ) {
+    const gpuData = toGpuTypedArray(volumeData.subarray(0, n));
     for (const axis of ['axial', 'coronal', 'sagittal'] as const) {
       // Eagerly create the renderer BEFORE uploading: tryUploadVolume3D often
       // runs from applyImageState before the first paint, and glRenderers used
@@ -1420,19 +1434,21 @@ function tryUploadVolume3D() {
 
   // Lazy-init VolumeRaycaster only when user switches to volume mode
   // Avoids wasting GPU memory + upload time for the common slice-only workflow
-  if (renderMode === 'volume' || mipInitialized) {
+  if (renderMode === 'volume' && !skipVolume3D) {
     if (!volumeRaycaster) {
       initVolumeRaycaster();
     }
     if (volumeRaycaster) {
-      const gpuData = toGpuTypedArray(volumeData);
-      volumeRaycaster.uploadVolume(gpuData, nx, ny, nz, dataSlope, dataInter);
+      const gpuData = volumeData.subarray(timeIdx * n, (timeIdx + 1) * n);
+      volumeRaycaster.uploadVolume(gpuData, nx, ny, nz, dataSlope, dataInter, [header.dx, header.dy, header.dz]);
     }
   }
 }
 
 function applyImageState(img: VolumeImage, preserveSlices = false) {
+  measureClickPending = measureDragStart = null;
   header = img.header;
+  timeIdx = Math.max(0, Math.min(timeIdx, (header?.nt || 1) - 1));
   computeViewFlips();
   volumeData = img.data;
   fullVolumeLoaded = !!img.data;
@@ -1450,7 +1466,7 @@ function applyImageState(img: VolumeImage, preserveSlices = false) {
   // Clear old GPU 3D textures so the new volume's data gets uploaded.
   // Without this, isVolume3DReady() stays true from the previous image and
   // tryUploadVolume3D() skips the upload — rendering stale data after a switch.
-  if (volumeData) {
+  {
     for (const axis of ['axial', 'coronal', 'sagittal'] as const) {
       glRenderers[axis]?.clearVolume3D();
       webgpuRenderers[axis]?.clearVolume3D();
@@ -1638,7 +1654,7 @@ bandwidthEstimator.onQualityChange(() => {
 });
 
 function scheduleNextImagePreload(currentIdx: number): void {
-  if (deferFullVolume || isVerySlowLink()) return;
+  if (viewerConfig.fullVolumePolicy === 'manual' || deferFullVolume || isVerySlowLink()) return;
   if (preloadTimer) {
     window.clearTimeout(preloadTimer);
     preloadTimer = null;
@@ -1647,12 +1663,13 @@ function scheduleNextImagePreload(currentIdx: number): void {
   // and the user has time to start scrolling before we consume bandwidth.
   preloadTimer = window.setTimeout(() => {
     preloadTimer = null;
-    if (deferFullVolume || isVerySlowLink()) return;
+    if (viewerConfig.fullVolumePolicy === 'manual' || deferFullVolume || isVerySlowLink()) return;
     const nextIdx = currentIdx + 1;
     if (nextIdx >= images.length) return;
     const nextImg = images[nextIdx];
     if (!nextImg || nextImg.data || nextImg.loadPromise) return;
     // Warm the TCP/TLS connection so the actual download starts faster
+    if (nextImg.route?.hostOnly || nextImg.state === 'loading') return;
     const nextUrl = nextImg.directUrl || nextImg.url;
     injectPreconnectHint(nextUrl);
     void warmupConnection(nextUrl);
@@ -1668,7 +1685,11 @@ async function ensureImageData(
 ): Promise<void> {
   const img = images[index];
   if (!img) return;
-  const loadKey = img.url;
+  if (!img.data && img.route?.hostOnly) {
+    if (reason === 'auto') return;
+    return requestHostVolume(img);
+  }
+  const loadKey = img.sourceVersion ? img.url + '|' + img.sourceVersion : img.url;
   await reprioritizeVolumeLoad(loadKey, priority);
   if (img.data) {
     img.lastAccess = Date.now();
@@ -1696,7 +1717,15 @@ async function ensureImageData(
         // sandboxed webview, and the volume download must never wait on the
         // cache (that hang looked exactly like a stuck fast-path load).
         const cached = await withTimeout(getVolumeCacheDB().get(loadKey), 3000, 'Volume cache read');
-        if (cached) {
+        if (
+          cached &&
+          cached.voxelData.byteLength ===
+            cached.header.nx *
+              cached.header.ny *
+              cached.header.nz *
+              (cached.header.nt || 1) *
+              (cached.header.bytesPerVoxel || 4)
+        ) {
           img.header = cached.header;
           img.data = makeTypedArrayFromBuffer(cached.voxelData, cached.datatype);
           img.min = cached.min;
@@ -1791,7 +1820,7 @@ async function ensureImageData(
           // Fire-and-forget: if IndexedDB is full or unavailable, just skip.
           if (img.data) {
             const volBuf =
-              img.data.byteOffset === 0
+              img.data.byteOffset === 0 && img.data.byteLength === img.data.buffer.byteLength
                 ? img.data.buffer
                 : img.data.buffer.slice(img.data.byteOffset, img.data.byteOffset + img.data.byteLength);
             getVolumeCacheDB()
@@ -1819,6 +1848,10 @@ async function ensureImageData(
       }
       perfMonitor.failures++;
       publishPerfMonitor();
+      if (reason === 'user' && img.route && img.loadId) {
+        img.loadPromise = undefined;
+        return requestHostVolume(img);
+      }
       throw lastError;
     },
     priority,
@@ -1835,7 +1868,7 @@ async function ensureImageData(
 }
 
 function setCurrentSlice(axis: Axis, data: Float32Array, width: number, height: number, factor = 1) {
-  currentSlices[axis] = { data, width, height, factor };
+  currentSlices[axis] = { data, width, height, factor, index: sliceIdx[axis], time: timeIdx };
 }
 
 function getAxisGeometry(
@@ -2204,6 +2237,13 @@ function resetHostSlicePending(): void {
 
 /** Drop every client-side relay artefact when a new image/transport starts. */
 function resetHostSliceState(): void {
+  for (const controller of sliceAbortControllers.values()) controller.abort();
+  sliceAbortControllers.clear();
+  interactiveAxes.clear();
+  for (const axis of ['axial', 'coronal', 'sagittal'] as const) {
+    window.clearTimeout(sliceQualityTimers[axis]);
+    delete sliceQualityTimers[axis];
+  }
   for (const [, timer] of hostPrefetchTimers) window.clearTimeout(timer);
   hostPrefetchTimers.clear();
   for (const [key, entry] of hostPrefetchInflight) {
@@ -2257,8 +2297,9 @@ function seedHostSliceCacheFromPreview(msg: PreviewData, opts?: { axialOnly?: bo
   }
 }
 
-async function requestSliceFrame(axis: Axis, factor = 1): Promise<void> {
-  if (!header) return;
+async function requestSliceFrame(axis: Axis, factor = 1): Promise<boolean> {
+  if (!header) return false;
+  const source = currentLoadId;
   // Abort any previous slice request for this axis
   const prevController = sliceAbortControllers.get(axis);
   if (prevController) prevController.abort();
@@ -2297,8 +2338,16 @@ async function requestSliceFrame(axis: Axis, factor = 1): Promise<void> {
           timeIdx: requestedTimeIdx,
           signal,
         });
-    if (signal.aborted) return;
-    if (response.index !== sliceIdx[axis]) return;
+    if (
+      signal.aborted ||
+      source !== currentLoadId ||
+      requestedTimeIdx !== timeIdx ||
+      volumeData ||
+      response.index !== sliceIdx[axis]
+    )
+      return false;
+    if (!response.data?.length || response.data.length !== response.width * response.height)
+      throw new Error('Invalid slice dimensions');
     sliceDiag(
       `frame-ok:${axis}`,
       `[slice] ${axis} idx=${response.index}/${geometry.maxIndex} factor=${response.factor || factor} ${response.width}x${response.height} bytes=${response.data?.length || 0}`,
@@ -2328,14 +2377,17 @@ async function requestSliceFrame(axis: Axis, factor = 1): Promise<void> {
       const unknownSlow = isGzip && axis !== 'axial' && !hostSliceSlowKnown[axis];
       if (!unknownSlow && !hostSliceSlow[axis]) scheduleHostSlicePrefetch(axis, response.index, factor);
     }
+    return true;
   } catch (err) {
-    if (isAbortError(err)) return;
+    if (signal.aborted || isAbortError(err)) return false;
     sliceDiag(
       `frame-fail:${axis}`,
       `[slice] ${axis} idx=${requestedIndex} factor=${factor} -> ${errorMessage(err)}`,
       4,
     );
     throw err;
+  } finally {
+    if (sliceAbortControllers.get(axis) === controller) sliceAbortControllers.delete(axis);
   }
 }
 
@@ -2368,52 +2420,46 @@ function reportSliceFailure(axis: Axis, error: unknown): void {
 }
 
 async function refreshSlices(axes: Axis[], interactive = false) {
-  if (!header) return;
+  if (!header || volumeHasTimepoint(timeIdx)) return;
   const factor = interactive ? getActiveDownsample() : 1;
-  const renderAt = performance.now();
-  let anyRendered = false;
-
-  // One axis must never be able to freeze the others: a stuck worker, proxy or
-  // IndexedDB lookup previously left the whole viewer unpainted (pan kept
-  // working because it does not go through refreshSlices).
+  const loadId = currentLoadId;
+  const t = timeIdx;
+  const started = performance.now();
   await Promise.all(
     axes.map(async (axis) => {
-      try {
-        await requestSliceFrame(axis, factor);
-      } catch (err) {
-        if (isAbortError(err)) return;
-        reportSliceFailure(axis, err);
-        return;
+      const idx = sliceIdx[axis];
+      interactiveAxes.add(axis);
+      window.clearTimeout(sliceQualityTimers[axis]);
+      delete sliceQualityTimers[axis];
+      const current = () => currentLoadId === loadId && t === timeIdx && idx === sliceIdx[axis] && !volumeData;
+      updateSliceInfo(axis);
+      if (crosshairVisible) updateCoordInfoFromCenter();
+      const draw = async (quality: number) => {
+        if (!current()) return false;
+        try {
+          if (!(await requestSliceFrame(axis, quality)) || !current()) return false;
+          sliceFailureCounts[axis] = 0;
+          updateSingleView(axis);
+          return true;
+        } catch (err) {
+          if (current() && !isAbortError(err)) reportSliceFailure(axis, err);
+          return false;
+        }
+      };
+      // Only the winning coarse response owns a follow-up. A cancelled request
+      // must not re-arm a timer that cancels the new full-quality request.
+      if ((await draw(factor)) && factor > 1 && current()) {
+        sliceQualityTimers[axis] = window.setTimeout(() => {
+          delete sliceQualityTimers[axis];
+          void draw(1);
+        }, 120);
       }
-      sliceFailureCounts[axis] = 0;
-      anyRendered = true;
-      // Until every axis settles, repaint the ones that already have pixels so
-      // a slow sibling cannot hide progress.
-      if (axes.length > 1) updateSingleView(axis);
     }),
   );
-
-  if (anyRendered) {
-    try {
-      renderAllViews();
-    } catch (err) {
-      // A throwing painter used to abort the whole slice refresh silently:
-      // the wheel changed sliceIdx but the canvas never repainted.
-      sliceDiag('render', `[slice] render failed: ${errorMessage(err)}`, 3);
-    }
-    perfMonitor.renderTimes.push(performance.now() - renderAt);
+  if (loadId === currentLoadId) {
+    perfMonitor.renderTimes.push(performance.now() - started);
     if (perfMonitor.renderTimes.length > 100) perfMonitor.renderTimes.shift();
-  }
-  publishPerfMonitor();
-  if (interactive && factor > 1) {
-    for (const axis of axes) {
-      if (sliceQualityTimers[axis]) window.clearTimeout(sliceQualityTimers[axis]);
-      sliceQualityTimers[axis] = window.setTimeout(() => {
-        requestSliceFrame(axis, 1)
-          .then(() => renderAllViews())
-          .catch(() => {});
-      }, 120);
-    }
+    publishPerfMonitor();
   }
 }
 
@@ -2474,7 +2520,7 @@ function pruneSliceCache(): void {
 }
 
 function getCachedSliceRender(axis: string, idx: number): HTMLCanvasElement | null {
-  const key = `${axis}:${idx}:${colormap}:${windowWidth}:${windowLevel}`;
+  const key = `${timeIdx}:${axis}:${idx}:${colormap}:${windowWidth}:${windowLevel}`;
   const cached = sliceRenderCache.get(key);
   if (cached) {
     cached.timestamp = Date.now();
@@ -2484,7 +2530,7 @@ function getCachedSliceRender(axis: string, idx: number): HTMLCanvasElement | nu
 }
 
 function setCachedSliceRender(axis: string, idx: number, canvas: HTMLCanvasElement): void {
-  const key = `${axis}:${idx}:${colormap}:${windowWidth}:${windowLevel}`;
+  const key = `${timeIdx}:${axis}:${idx}:${colormap}:${windowWidth}:${windowLevel}`;
   sliceRenderCache.set(key, { canvas, timestamp: Date.now() });
   pruneSliceCache();
 }
@@ -2548,7 +2594,7 @@ class PrefetchPriorityQueue {
 
   private async executeJob(job: PrefetchJob): Promise<void> {
     if (job.cancelled || !header || !volumeData) return;
-    const cacheKey = `${job.axis}:${job.sliceIdx}:${colormap}:${windowWidth}:${windowLevel}`;
+    const cacheKey = `${timeIdx}:${job.axis}:${job.sliceIdx}:${colormap}:${windowWidth}:${windowLevel}`;
     if (sliceRenderCache.has(cacheKey)) {
       prefetchStats.recordHit();
       return;
@@ -2593,7 +2639,7 @@ class PrefetchPriorityQueue {
         } else {
           for (let i = 0; i < n; i++) {
             const norm = (slice[i] - globalMin) / dataRange;
-            const t = Math.max(0, Math.min(1, (norm - lo) / range));
+            const t = Math.round(Math.max(0, Math.min(1, (norm - lo) / range)) * 255) / 255;
             normalized[i] = (t * 255 + 0.5) | 0;
           }
         }
@@ -2683,7 +2729,7 @@ class PredictivePrefetcher {
     this.lastTime[axis] = now;
 
     // Record miss if this slice wasn't prefetched
-    const cacheKey = `${axis}:${sliceIndex}:${colormap}:${windowWidth}:${windowLevel}`;
+    const cacheKey = `${timeIdx}:${axis}:${sliceIndex}:${colormap}:${windowWidth}:${windowLevel}`;
     if (!sliceRenderCache.has(cacheKey)) {
       prefetchStats.recordMiss(axis, sliceIndex);
     } else {
@@ -2742,7 +2788,7 @@ function preloadSlices(axis: 'axial' | 'coronal' | 'sagittal', currentIdx: numbe
   for (let d = 1; d <= prefetchRange; d++) {
     const idx = currentIdx + d * direction;
     if (idx < 0 || idx >= max) continue;
-    const cacheKey = `${axis}:${idx}:${colormap}:${windowWidth}:${windowLevel}`;
+    const cacheKey = `${timeIdx}:${axis}:${idx}:${colormap}:${windowWidth}:${windowLevel}`;
     if (sliceRenderCache.has(cacheKey)) continue;
 
     prefetchStats.recordPrefetch(axis, idx);
@@ -2767,7 +2813,7 @@ function preloadSlices(axis: 'axial' | 'coronal' | 'sagittal', currentIdx: numbe
   for (let d = 1; d <= 2; d++) {
     const idx = currentIdx - d * direction;
     if (idx < 0 || idx >= max) continue;
-    const cacheKey = `${axis}:${idx}:${colormap}:${windowWidth}:${windowLevel}`;
+    const cacheKey = `${timeIdx}:${axis}:${idx}:${colormap}:${windowWidth}:${windowLevel}`;
     if (sliceRenderCache.has(cacheKey)) continue;
 
     prefetchStats.recordPrefetch(axis, idx);
@@ -2776,14 +2822,6 @@ function preloadSlices(axis: 'axial' | 'coronal' | 'sagittal', currentIdx: numbe
 }
 
 function getOrCreateRenderer(axis: Axis): WebGLRenderer | null {
-  // GPU slice rendering is OPT-IN only (niftispy.renderBackend=webgl).
-  // The default 'auto' must keep using the CPU canvas2d painter: it is the
-  // only path that letterboxes each volume by its true physical aspect
-  // ratio and applies the per-image orientation flips, so every subject
-  // keeps its own size and orientation (ITK-SNAP-like). The GPU 3D-texture
-  // path stretches the volume texture across the full canvas and only
-  // honors the manual viewFlips — routed through it by default, every
-  // brain rendered identically sized/oriented.
   if (viewerConfig.renderBackend !== 'webgl' || !perfProfile.gpuAvailable) return null;
   const existing = glRenderers[axis];
   if (existing?.isReady()) return existing;
@@ -2870,14 +2908,7 @@ function renderVolume3D(): void {
   viewMatrix[14] = -3.0 / volumeZoom;
   viewMatrix[15] = 1;
 
-  volumeRaycaster.render(
-    viewMatrix,
-    projMatrix,
-    windowLevel - windowWidth * 0.5,
-    windowWidth || 1,
-    globalMin,
-    globalMax - globalMin || 1,
-  );
+  volumeRaycaster.render(viewMatrix, projMatrix, windowLevel, windowWidth || 1, globalMin, globalMax - globalMin || 1);
 }
 
 function setupVolumeInteraction(): void {
@@ -2984,6 +3015,7 @@ function paintSlice3D(axis: string, w: number, h: number, pixelW: number, pixelH
     canvas.height = newH3d;
   }
 
+  const dst = { x: ((dw - cw) / 2 + panX) * dpr, y: ((dh - ch) / 2 + panY) * dpr, w: cw * dpr, h: ch * dpr };
   const renderer = getOrCreateRenderer(axis as Axis);
   const flips = viewFlips[axis] || { flipX: false, flipY: false };
   const axisIdx = axis === 'axial' ? 0 : axis === 'coronal' ? 1 : 2;
@@ -2999,7 +3031,7 @@ function paintSlice3D(axis: string, w: number, h: number, pixelW: number, pixelH
       header.nx,
       header.ny,
       header.nz,
-      windowLevel - windowWidth * 0.5,
+      windowLevel,
       windowWidth || 1,
       colormap,
       flips.flipX,
@@ -3033,6 +3065,7 @@ function paintSlice3D(axis: string, w: number, h: number, pixelW: number, pixelH
       flips.flipY,
       dataSlope,
       dataInter,
+      dst,
     )
   ) {
     updateDirectionLabels(axis);
@@ -3060,7 +3093,6 @@ function paintSlice(axis: string, data: Float32Array, w: number, h: number, pixe
     renderVolume3D();
     return;
   }
-  if (renderMode === 'volume') return;
 
   const canvas = canvases[axis as keyof typeof canvases];
   if (!canvas || !data || data.length === 0) return;
@@ -3106,6 +3138,7 @@ function paintSlice(axis: string, data: Float32Array, w: number, h: number, pixe
     canvas.height = newH;
   }
 
+  const dst = { x: ((dw - cw) / 2 + panX) * dpr, y: ((dh - ch) / 2 + panY) * dpr, w: cw * dpr, h: ch * dpr };
   const renderer = getOrCreateRenderer(axis as Axis);
   const flips = viewFlips[axis] || { flipX: false, flipY: false };
 
@@ -3114,7 +3147,15 @@ function paintSlice(axis: string, data: Float32Array, w: number, h: number, pixe
   }
 
   // Try 3D texture paths (WebGPU or WebGL2) when volume is uploaded
-  if (renderBackend !== 'canvas2d' && renderBackend !== 'webgl2d' && renderer && renderer.isVolume3DReady() && header) {
+  if (
+    timeIdx === 0 &&
+    volumeData &&
+    renderBackend !== 'canvas2d' &&
+    renderBackend !== 'webgl2d' &&
+    renderer &&
+    renderer.isVolume3DReady() &&
+    header
+  ) {
     const axisIdx = axis === 'axial' ? 0 : axis === 'coronal' ? 1 : 2;
 
     const webgpuRenderer = webgpuRenderers[axis as Axis];
@@ -3128,7 +3169,7 @@ function paintSlice(axis: string, data: Float32Array, w: number, h: number, pixe
         header.nx,
         header.ny,
         header.nz,
-        windowLevel - windowWidth * 0.5,
+        windowLevel,
         windowWidth || 1,
         colormap,
         flips.flipX,
@@ -3161,6 +3202,7 @@ function paintSlice(axis: string, data: Float32Array, w: number, h: number, pixe
         flips.flipY,
         dataSlope,
         dataInter,
+        dst,
       )
     ) {
       updateDirectionLabels(axis);
@@ -3188,6 +3230,7 @@ function paintSlice(axis: string, data: Float32Array, w: number, h: number, pixe
       colormap,
       flips.flipX,
       flips.flipY,
+      dst,
     )
   ) {
     updateDirectionLabels(axis);
@@ -3266,7 +3309,7 @@ function paintSlice(axis: string, data: Float32Array, w: number, h: number, pixe
     // Single-pass: normalize + colormap in one loop
     for (let i = 0; i < n; i++) {
       const norm = (data[i] - globalMin) / dataRange;
-      const t = Math.max(0, Math.min(1, (norm - lo) / range));
+      const t = Math.round(Math.max(0, Math.min(1, (norm - lo) / range)) * 255) / 255;
       const [r, g, b] = cmapFn(t);
       const idx = i * 4;
       pixels[idx] = r;
@@ -3331,17 +3374,7 @@ function getCoordLabelX(axis: string): { left: string; right: string } {
     return { left: 'R', right: 'L' };
   }
 
-  // Determine which srow vector corresponds to the screen X axis
-  let srow: number[];
-  if (axis === 'axial') {
-    srow = header.srow_x; // X axis on axial = voxel X
-  } else if (axis === 'coronal') {
-    srow = header.srow_x; // X axis on coronal = voxel X
-  } else {
-    srow = header.srow_y; // X axis on sagittal = voxel Y
-  }
-
-  const dirInfo = getAnatomicalAxisDir(srow);
+  const dirInfo = getHeaderAxisDir(header, axis === 'sagittal' ? 1 : 0);
   const flips = viewFlips[axis] || { flipX: false, flipY: false };
 
   // The label depends on the dominant anatomical direction and whether we flip
@@ -3370,17 +3403,7 @@ function getCoordLabelY(axis: string): { top: string; bottom: string } {
     return { top: 'S', bottom: 'I' };
   }
 
-  // Determine which srow vector corresponds to the screen Y axis
-  let srow: number[];
-  if (axis === 'axial') {
-    srow = header.srow_y; // Y axis on axial = voxel Y
-  } else if (axis === 'coronal') {
-    srow = header.srow_z; // Y axis on coronal = voxel Z
-  } else {
-    srow = header.srow_z; // Y axis on sagittal = voxel Z
-  }
-
-  const dirInfo = getAnatomicalAxisDir(srow);
+  const dirInfo = getHeaderAxisDir(header, axis === 'axial' ? 1 : 2);
   const flips = viewFlips[axis] || { flipX: false, flipY: false };
 
   const positiveLabel = letters[dirInfo.axis][1]; // R, A, or S
@@ -3539,25 +3562,20 @@ function updateScaleBar(axis: string, pixelW: number, pixelH: number, zoom: numb
   const scaleBar = container.querySelector('.scale-bar') as HTMLDivElement;
   if (!scaleBar || cw <= 0) return;
 
-  const mmPerScreenPixel = (pixelW * zoom) / cw;
+  const mmPerScreenPixel = (pixelW * spatialUnitToMm(header.xyzt_units)) / cw;
+  void zoom;
 
   const targetWidth = Math.min(50, cw * 0.35);
-  const niceValues = [1, 2, 5, 10, 20, 50, 100, 200];
-
   const maxMm = targetWidth * mmPerScreenPixel;
-
-  let barMm = 1;
-  for (const v of niceValues) {
-    if (v <= maxMm) barMm = v;
-    else break;
-  }
-
+  if (!(maxMm > 0) || !Number.isFinite(maxMm)) return;
+  const decade = 10 ** Math.floor(Math.log10(maxMm));
+  const barMm = Number(((maxMm >= 5 * decade ? 5 : maxMm >= 2 * decade ? 2 : 1) * decade).toPrecision(4));
   const barPixels = barMm / mmPerScreenPixel;
 
   scaleBar.style.width = barPixels + 'px';
   const label = scaleBar.querySelector('span');
   if (label) {
-    label.textContent = `${barMm}mm`;
+    label.textContent = `${barMm} ${spatialLabel(header, fileName)}`;
   }
 }
 
@@ -3615,7 +3633,7 @@ function updateMinimap(
             const sy = mflips.flipY ? Math.floor((my / mh) * h) : h - 1 - Math.floor((my / mh) * h);
             const v = sliceData[sy * w + sx];
             const norm = (v - globalMin) / dataRange;
-            const t = Math.max(0, Math.min(1, (norm - lo) / range));
+            const t = Math.round(Math.max(0, Math.min(1, (norm - lo) / range)) * 255) / 255;
             const [r, g, b] = cmapFn(t);
             const idx = (my * mw + mx) * 4;
             pixels[idx] = r;
@@ -3690,6 +3708,8 @@ function renderAllViews() {
     // the ACTIVE image's volumeData. Clicking an unloaded image in the picker
     // must not collapse the overlay/SBS views into the single-image preview.
     compareRenderer.renderCompareViews();
+    if (crosshairVisible) updateCoordInfoFromCenter();
+    paintMeasurements();
     return;
   }
 
@@ -3697,7 +3717,12 @@ function renderAllViews() {
     // When WebGL3D/WebGPU texture is ready, skip CPU extractSlice — GPU samples directly
     const renderer3D = glRenderers.axial;
     const hasVolume3D =
-      renderer3D && renderer3D.isVolume3DReady() && renderBackend !== 'canvas2d' && renderBackend !== 'webgl2d';
+      renderMode !== 'volume' &&
+      timeIdx === 0 &&
+      renderer3D &&
+      renderer3D.isVolume3DReady() &&
+      renderBackend !== 'canvas2d' &&
+      renderBackend !== 'webgl2d';
     if (hasVolume3D) {
       // GPU path: paintSlice3D uses 3D texture sampling, no CPU extraction needed
       paintSlice3D('axial', nx, ny, nx * dx, ny * dy);
@@ -3717,11 +3742,11 @@ function renderAllViews() {
       const lodSlice = lod?.[axis];
       const fallback = currentSlices[axis];
 
-      if (enableLOD && lodSlice) {
+      if (enableLOD && lodSlice && timeIdx === 0 && !interactiveAxes.has(axis)) {
         const pixelW = axis === 'sagittal' ? ny * dy : nx * dx;
         const pixelH = axis === 'axial' ? ny * dy : nz * dz;
         paintSlice(axis, lodSlice.data, lodSlice.w, lodSlice.h, pixelW, pixelH);
-      } else if (fallback) {
+      } else if (fallback && fallback.index === sliceIdx[axis] && fallback.time === timeIdx) {
         const pixelW = axis === 'sagittal' ? ny * dy : nx * dx;
         const pixelH = axis === 'axial' ? ny * dy : nz * dz;
         paintSlice(axis, fallback.data, fallback.width, fallback.height, pixelW, pixelH);
@@ -3731,7 +3756,7 @@ function renderAllViews() {
 
   updateAllInfo();
   if (crosshairVisible) updateCoordInfoFromCenter();
-  drawMeasurements(measurements, highContrastPreferred);
+  paintMeasurements();
 
   if (volumeData) {
     preloadSlices('axial', sliceIdx.axial);
@@ -3756,22 +3781,14 @@ function updateCoordInfoFromCenter() {
       return;
     }
     const h0 = img0.header;
-    const h1 = img1.header;
     if (cx < 0 || cx >= h0!.nx || cy < 0 || cy >= h0!.ny || cz < 0 || cz >= h0!.nz) {
       coordEl.textContent = '';
       return;
     }
-    const v0 = img0.data[cz * h0!.ny * h0!.nx + cy * h0!.nx + cx] * img0.slope + img0.inter;
     const [wx, wy, wz] = voxelToWorld(h0!, cx, cy, cz);
-    const [vx1, vy1, vz1] = worldToVoxel(h1!, wx, wy, wz);
-    const ix1 = Math.round(vx1),
-      iy1 = Math.round(vy1),
-      iz1 = Math.round(vz1);
-    let v1 = '---';
-    if (ix1 >= 0 && ix1 < h1!.nx && iy1 >= 0 && iy1 < h1!.ny && iz1 >= 0 && iz1 < h1!.nz) {
-      v1 = (img1.data[iz1 * h1!.ny * h1!.nx + iy1 * h1!.nx + ix1] * img1.slope + img1.inter).toFixed(4);
-    }
-    coordEl.textContent = `x=${cx} y=${cy} z=${cz}\n${img0.name}: ${v0.toFixed(4)}\n${img1.name}: ${v1}`;
+    const v0 = compareRenderer.sampleImageAtWorld(img0, wx, wy, wz);
+    const v1 = compareRenderer.sampleImageAtWorld(img1, wx, wy, wz)?.toFixed(4) ?? '---';
+    coordEl.textContent = `x=${cx} y=${cy} z=${cz}\n${img0.name}: ${v0?.toFixed(4) ?? '---'}\n${img1.name}: ${v1}`;
     return;
   }
 
@@ -3781,8 +3798,12 @@ function updateCoordInfoFromCenter() {
   }
   let val: number;
   if (volumeData) {
-    val = volumeData[cz * header.ny * header.nx + cy * header.nx + cx] * dataSlope + dataInter;
-  } else if (currentSlices.axial) {
+    if (!volumeHasTimepoint(timeIdx)) {
+      coordEl.textContent = '';
+      return;
+    }
+    val = volumeData[((timeIdx * header.nz + cz) * header.ny + cy) * header.nx + cx] * dataSlope + dataInter;
+  } else if (currentSlices.axial && currentSlices.axial.index === cz && currentSlices.axial.time === timeIdx) {
     // Slice mode frames can be downsampled (factor > 1), so the full-resolution
     // voxel coordinate has to be mapped into the slice's own grid. Indexing the
     // small buffer with cx/cy returned undefined and .toFixed() threw inside
@@ -3804,6 +3825,8 @@ function updateCoordInfoFromCenter() {
 }
 
 function extractSliceFromImage(img: VolumeImage, axis: 'axial' | 'coronal' | 'sagittal', idx: number): Float32Array {
+  const savedTime = timeIdx;
+  timeIdx = Math.min(timeIdx, Math.max(0, (img.header?.nt || 1) - 1));
   const savedHeader = header;
   const savedData = volumeData;
   const savedSlope = dataSlope;
@@ -3814,6 +3837,7 @@ function extractSliceFromImage(img: VolumeImage, axis: 'axial' | 'coronal' | 'sa
   dataInter = img.inter;
   const maxIdx = axis === 'axial' ? img.header!.nz - 1 : axis === 'coronal' ? img.header!.ny - 1 : img.header!.nx - 1;
   const slice = extractSlice(axis, Math.max(0, Math.min(maxIdx, idx)));
+  timeIdx = savedTime;
   header = savedHeader;
   volumeData = savedData;
   dataSlope = savedSlope;
@@ -3824,12 +3848,21 @@ function extractSliceFromImage(img: VolumeImage, axis: 'axial' | 'coronal' | 'sa
 function paintMIP(interactive = false) {
   if (!header) return;
   if (!volumeData || !fullVolumeLoaded) {
+    const source = images[activeImageIdx];
     void ensureFullVolumeForTool().then((ok) => {
-      if (ok) paintMIP(interactive);
+      if (ok && images[activeImageIdx] === source) paintMIP(interactive);
     });
     return;
   }
-  const mip = computeMIP(viewState.mip.rot, interactive, { header, volumeData, dataSlope, dataInter, globalMin });
+  const frame = header.nx * header.ny * header.nz;
+  if (!volumeHasTimepoint(timeIdx)) return;
+  const mip = computeMIP(viewState.mip.rot, interactive, {
+    header,
+    volumeData: volumeData.subarray(frame * timeIdx, frame * (timeIdx + 1)),
+    dataSlope,
+    dataInter,
+    globalMin,
+  });
   const outW = mip.w,
     outH = mip.h;
   if (!outW || !outH) return;
@@ -3870,7 +3903,7 @@ function paintMIP(interactive = false) {
 
   for (let i = 0; i < outW * outH; i++) {
     const norm = (mip.data[i] - globalMin) / dataRange;
-    const t = Math.max(0, Math.min(1, (norm - lo) / range));
+    const t = Math.round(Math.max(0, Math.min(1, (norm - lo) / range)) * 255) / 255;
     const [r, g, b] = cmapFn(t);
     const idx = i * 4;
     pixels[idx] = r;
@@ -3900,11 +3933,12 @@ function scheduleMIPRender(interactive: boolean): void {
   mipInteractivePending = mipInteractivePending || interactive;
   if (mipRenderScheduled) return;
   mipRenderScheduled = true;
+  const img = images[activeImageIdx];
   requestAnimationFrame(() => {
     mipRenderScheduled = false;
     const wasInteractive = mipInteractivePending;
     mipInteractivePending = false;
-    paintMIP(wasInteractive);
+    if (img === images[activeImageIdx]) paintMIP(wasInteractive);
   });
 }
 
@@ -3916,10 +3950,21 @@ function scheduleMIPRender(interactive: boolean): void {
 const pendingAxisRenders = new Set<'axial' | 'coronal' | 'sagittal'>();
 let axisRenderTimer: number | null = null;
 
+function requestPaint(callback: () => void): number {
+  let done = false;
+  const run = () => {
+    if (done) return;
+    done = true;
+    window.clearTimeout(timeout);
+    callback();
+  };
+  const timeout = window.setTimeout(run, 150);
+  return requestAnimationFrame(run);
+}
 function scheduleSingleViewRender(axis: 'axial' | 'coronal' | 'sagittal'): void {
   pendingAxisRenders.add(axis);
   if (axisRenderTimer !== null) return;
-  axisRenderTimer = requestAnimationFrame(() => {
+  axisRenderTimer = requestPaint(() => {
     axisRenderTimer = null;
     const axes = [...pendingAxisRenders];
     pendingAxisRenders.clear();
@@ -3947,6 +3992,7 @@ function updateSingleView(axis: 'axial' | 'coronal' | 'sagittal') {
     // Skip CPU extractSlice when 3D texture is ready (first timepoint only)
     const renderer3D = glRenderers[axis as Axis];
     const hasVolume3D =
+      renderMode !== 'volume' &&
       timeIdx === 0 &&
       renderer3D &&
       renderer3D.isVolume3DReady() &&
@@ -3979,9 +4025,9 @@ function updateSingleView(axis: 'axial' | 'coronal' | 'sagittal') {
     const pixelW = axis === 'sagittal' ? ny * dy : nx * dx;
     const pixelH = axis === 'axial' ? ny * dy : nz * dz;
 
-    if (enableLOD && lodSlice) {
+    if (enableLOD && lodSlice && timeIdx === 0 && !interactiveAxes.has(axis)) {
       paintSlice(axis, lodSlice.data, lodSlice.w, lodSlice.h, pixelW, pixelH);
-    } else if (fallback) {
+    } else if (fallback && fallback.index === sliceIdx[axis] && fallback.time === timeIdx) {
       paintSlice(axis, fallback.data, fallback.width, fallback.height, pixelW, pixelH);
     }
   }
@@ -3992,6 +4038,7 @@ function updateSingleView(axis: 'axial' | 'coronal' | 'sagittal') {
 
   // Scrolling one axis moves the crosshair in the other two views — update all.
   updateAllCrosshairs();
+  paintMeasurements();
 
   if (volumeHasTimepoint(timeIdx)) preloadSlices(axis, sliceIdx[axis]);
 }
@@ -4009,7 +4056,11 @@ function updateSliceInfo(axis: 'axial' | 'coronal' | 'sagittal') {
   const el = document.getElementById(`${axis}-info`);
   if (!el) return;
   const max = axis === 'axial' ? header.nz : axis === 'coronal' ? header.ny : header.nx;
-  el.textContent = `${sliceIdx[axis] + 1}/${max}`;
+  const shown = currentSlices[axis];
+  const pending = !volumeData && (!shown || shown.index !== sliceIdx[axis] || shown.time !== timeIdx);
+  el.textContent = pending
+    ? `Loading ${sliceIdx[axis] + 1}/${max}…`
+    : `${sliceIdx[axis] + 1}/${max}${!volumeData && shown && shown.factor > 1 ? ' · 1/' + shown.factor : ''}`;
 }
 
 function updateSliderValues() {
@@ -4074,11 +4125,20 @@ function updateFileInfo() {
   if (fileNameEl) fileNameEl.textContent = fileName;
   if (formatBadge) formatBadge.style.display = fileName.endsWith('.zarr') ? 'inline-block' : 'none';
   if (fileDetailEl) {
-    fileDetailEl.innerHTML = `
-      <span>${nx}×${ny}×${nz}${nt > 1 ? `×${nt}` : ''}</span>
-      <span>${dx.toFixed(2)}×${dy.toFixed(2)}×${dz.toFixed(2)}mm</span>
-      <span>${dtName}${gz ? ' (gz)' : ''}</span>
-    `;
+    const unit = spatialLabel(header, fileName);
+    const scale = spatialUnitToMm(header.xyzt_units);
+    const values = [
+      `${nx}×${ny}×${nz}${nt > 1 ? '×' + nt : ''}`,
+      [dx, dy, dz].map((x) => Number((x * scale).toPrecision(4))).join('×') + ' ' + unit,
+      dtName + (gz ? ' (gz)' : ''),
+    ];
+    fileDetailEl.replaceChildren(
+      ...values.map((text) => {
+        const span = document.createElement('span');
+        span.textContent = text;
+        return span;
+      }),
+    );
   }
 }
 
@@ -4247,7 +4307,12 @@ function updateHeaderPanel(info?: NiiHeader) {
 
   const rows: [string, string][] = [
     ['Dimensions', `${h.nx} × ${h.ny} × ${h.nz}`],
-    ['Voxel Size', `${(h.dx || 0).toFixed(4)} × ${(h.dy || 0).toFixed(4)} × ${(h.dz || 0).toFixed(4)} mm`],
+    [
+      'Voxel Size',
+      [h.dx, h.dy, h.dz].map((x) => Number((x * spatialUnitToMm(h.xyzt_units)).toPrecision(6))).join(' × ') +
+        ' ' +
+        spatialLabel(h, fileName),
+    ],
     ['Data Type', DATATYPE_NAMES[h.datatype] ?? `dt=${h.datatype}`],
     ['scl_slope', String(h.scl_slope ?? 1)],
     ['scl_inter', String(h.scl_inter ?? 0)],
@@ -4274,23 +4339,30 @@ function updateHeaderPanel(info?: NiiHeader) {
   if ((!orientation || orientation === 'unknown') && h.qform_code > 0 && h.quatern_b !== undefined) {
     orientation = computeOrientationFromQform(h);
   }
-  // Final fallback: infer from voxel sizes (diagonal sform assumption)
-  if (!orientation || orientation === 'unknown') {
-    orientation = 'RAS'; // NIfTI default coordinate system
-  }
+  if (!orientation) orientation = 'unknown';
   rows.push(['Orientation', orientation]);
 
-  content.innerHTML = rows
-    .map(
-      ([key, val]) =>
-        `<div class="header-row"><span class="header-key">${key}</span><span class="header-val" title="Click to copy" data-copy="${val}">${val}</span></div>`,
-    )
-    .join('');
+  // Header strings come from the input file. Keep them as plain text.
+  content.replaceChildren(
+    ...rows.map(([key, value]) => {
+      const row = document.createElement('div');
+      row.className = 'header-row';
+      const label = document.createElement('span');
+      label.className = 'header-key';
+      label.textContent = key;
+      const val = document.createElement('span');
+      val.className = 'header-val';
+      val.title = 'Click to copy';
+      val.textContent = String(value);
+      row.append(label, val);
+      return row;
+    }),
+  );
 
   // Add click-to-copy handlers
   content.querySelectorAll('.header-val').forEach((el) => {
     el.addEventListener('click', () => {
-      const text = (el as HTMLElement).getAttribute('data-copy') || el.textContent || '';
+      const text = el.textContent || '';
       navigator.clipboard
         .writeText(text)
         .then(() => {
@@ -4358,8 +4430,8 @@ function applyPreviewData(previewData: PreviewData) {
 }
 
 function setPrimaryImageFromPreview(previewData: PreviewData) {
-  images.length = 0;
-  images.push({
+  images[activeImageIdx] = {
+    ...images[activeImageIdx],
     header: previewData.header,
     data: null,
     min: previewData.globalMin,
@@ -4377,8 +4449,7 @@ function setPrimaryImageFromPreview(previewData: PreviewData) {
     },
     state: 'preview',
     lastAccess: Date.now(),
-  });
-  activeImageIdx = 0;
+  };
   publishPerfMonitor();
 }
 
@@ -4436,25 +4507,53 @@ async function fetchPreviewData(url: string = fileUrl): Promise<PreviewData | nu
 let directPreviewReceived = false;
 let directPreviewTimer: number | null = null;
 
-// State for the Remote-SSH chunked volume transfer. Only one chunked
-// transfer is active at a time; a new transfer resets this state.
-let chunkedState: {
-  total: number;
-  received: number;
-  nextExpected: number;
-  pending: Map<number, ArrayBuffer>;
-  controller: ReadableStreamDefaultController<Uint8Array> | null;
-  decompressedChunks: Uint8Array[];
-  decompressedLen: number;
-  header: NiiHeader | null;
-  fileName: string;
-  fileSize: number;
-  validationToken: string;
-  receiveTime: number;
-  generation: number; // incremented on each new transfer; stale readers check this
-  earlyPreviewSent: boolean;
-} | null = null;
-let chunkedGeneration = 0;
+// Independent decoders and manual full-volume promises, keyed by host load ID.
+const transfers = new Map<string, RelayTransfer>();
+const waitingForVolume = new Map<string, { finish: (err?: unknown) => void }>();
+
+function finishHostLoad(loadId: string, err?: unknown) {
+  waitingForVolume.get(loadId)?.finish(err);
+  if (err) {
+    const img = images.find((x) => x.loadId === loadId);
+    if (img) img.state = img.preview ? 'preview' : 'error';
+    if (loadId === currentLoadId && !isAbortError(err)) {
+      if (img?.preview) showToast(errorMessage(err));
+      else {
+        loading.style.display = 'flex';
+        updateProgress(0, 'Error: ' + errorMessage(err));
+      }
+    }
+  }
+}
+
+async function requestHostVolume(img: VolumeImage): Promise<void> {
+  if (img.data) return;
+  if (img.loadPromise) return img.loadPromise;
+  const loadId = img.loadId!;
+  img.loadPromise = new Promise<void>((resolve, reject) => {
+    const timeout = window.setTimeout(
+      () => finishHostLoad(loadId, new Error('Volume transfer timed out. Retry.')),
+      180000,
+    );
+    waitingForVolume.set(loadId, {
+      finish(err) {
+        window.clearTimeout(timeout);
+        waitingForVolume.delete(loadId);
+        if (err) reject(err);
+        else resolve();
+      },
+    });
+    vscode.postMessage({
+      type: 'remoteHttpFallback',
+      loadId,
+      webviewId: currentWebviewId,
+      reason: 'Requested full volume',
+    });
+  }).finally(() => {
+    img.loadPromise = undefined;
+  });
+  return img.loadPromise;
+}
 
 // ─────────────────────────────────────────────────────────────────────────
 // Registration to template space (MNI standard / custom) — sidebar flow.
@@ -4465,6 +4564,7 @@ let chunkedGeneration = 0;
 // ─────────────────────────────────────────────────────────────────────────
 
 const registration = new RegistrationController({
+  getTimeIndex: () => timeIdx,
   getImages: () => images,
   getActiveIndex: () => activeImageIdx,
   getHeader: () => header,
@@ -4491,6 +4591,21 @@ const registration = new RegistrationController({
   },
 });
 
+function activateReference(img: VolumeImage) {
+  if (images[activeImageIdx] !== img) {
+    rememberTime();
+    timeIdx = img.time ?? timeIdx;
+  }
+  resetHostSliceState();
+  activeImageIdx = images.indexOf(img);
+  currentLoadId = img.loadId || '';
+  fileUrl = img.url;
+  directUrl = img.directUrl;
+  hostSliceMode = false;
+  hostSliceEntryId = '';
+  deferFullVolume = false;
+  hideLowResBadge();
+}
 function enterCompareOverlayUI(): void {
   compareMode = true;
   compareLayout = 'overlay';
@@ -4502,8 +4617,8 @@ function enterCompareOverlayUI(): void {
   const img0 = cmpImg(0);
   const img1 = cmpImg(1);
   if (!img0 || !img1) return;
+  activateReference(img0);
   applyImageState(img0, true);
-  activeImageIdx = images.indexOf(img0);
   const cmapSelect = document.getElementById('colormap') as HTMLSelectElement | null;
   if (cmapSelect && img0) {
     cmapSelect.value = img0.colormap;
@@ -4535,6 +4650,26 @@ window.addEventListener('DOMContentLoaded', () => {
 
 window.addEventListener('message', async (e) => {
   const msg = e.data;
+  if (msg.loadId && msg.loadId !== currentLoadId && msg.type !== 'newImage' && msg.type !== 'config') {
+    const target = images.find((im) => im.loadId === msg.loadId);
+    if (!target) return;
+    if (msg.type === 'loadError') {
+      finishHostLoad(msg.loadId, new Error(msg.message));
+      return;
+    }
+    if (msg.type === 'remoteSliceMode' || msg.type === 'remoteSshHttp') {
+      target.url = msg.url;
+      target.directUrl = '';
+      target.preParsedHeader = msg.hostParsed ? msg.header : undefined;
+      target.route = routeFromMessage(msg);
+      target.sourceVersion = msg.validationToken || msg.loadId;
+      if (msg.header) target.header = msg.header;
+      if (msg.type === 'remoteSshHttp')
+        void ensureImageData(images.indexOf(target), 'background').catch((err) => finishHostLoad(msg.loadId, err));
+      return;
+    }
+    if (!['cachedVolume', 'compressedVolume', 'chunkedVolume'].includes(msg.type)) return;
+  }
 
   if (msg.type === 'sliceResponse') {
     void handleSliceResponse(msg).catch((err) => {
@@ -4552,15 +4687,29 @@ window.addEventListener('message', async (e) => {
   }
 
   if (msg.type === 'newImage') {
+    clearFastPathWatchdog();
+    if (directPreviewTimer) {
+      window.clearTimeout(directPreviewTimer);
+      directPreviewTimer = null;
+    }
     resetHostSliceState();
     remoteOrthoSeq = 0;
     hostSliceMode = false;
     hostSliceEntryId = '';
     currentLoadId = msg.loadId || currentLoadId;
     const target = msg.directUrl || msg.fileUrl;
-    injectPreconnectHint(target);
-    void warmupConnection(target);
+    if (isWarmupable(target)) {
+      injectPreconnectHint(target);
+      void warmupConnection(target);
+    }
     loadNewImage(msg.fileUrl, msg.fileName, msg.isGzip, msg.isRemote, msg.directUrl);
+    images[activeImageIdx].sourceVersion = msg.validationToken || currentLoadId;
+    broadcastToSliceWorkers({
+      type: 'setFileHash',
+      fileName,
+      fileSize: msg.fileSize || 0,
+      identity: fileUrl + '|' + images[activeImageIdx].sourceVersion,
+    });
     return;
   }
 
@@ -4573,11 +4722,15 @@ window.addEventListener('message', async (e) => {
 
   if (msg.type === 'regStatus') {
     // Host-side failure / cancellation before any worker was started.
-    registration.handleHostFailure(String(msg.message || ''), !!msg.cancelled);
+    registration.handleHostFailure(String(msg.message || ''), !!msg.cancelled, msg.requestId);
     return;
   }
 
   if (msg.type === 'loadError') {
+    transfers.get(msg.loadId)?.abort(new Error(msg.message));
+    transfers.delete(msg.loadId);
+    finishHostLoad(msg.loadId || currentLoadId, new Error(msg.message || 'Image loading failed'));
+    if (images[activeImageIdx]?.preview) return;
     // Host-parsed formats (e.g. .npy) report parse/read failures directly;
     // there is no HTTP fallback that could recover them.
     if (directPreviewTimer) {
@@ -4651,7 +4804,7 @@ window.addEventListener('message', async (e) => {
       });
       activeImageIdx = 0;
     } else {
-      const idx = images.length - 1;
+      const idx = activeImageIdx;
       images[idx].url = fileUrl;
       images[idx].directUrl = '';
       images[idx].name = fileName;
@@ -4690,7 +4843,7 @@ window.addEventListener('message', async (e) => {
   if (msg.type === 'remoteSliceMode') {
     resetHostSliceState();
     remoteOrthoSeq = 0;
-    remotePreviewStartedAt = Date.now();
+
     remotePreviewToken = msg.validationToken || '';
     const dispatchLoadId = msg.loadId || currentLoadId;
     currentLoadId = dispatchLoadId;
@@ -4723,13 +4876,21 @@ window.addEventListener('message', async (e) => {
         if (dispatchLoadId !== currentLoadId) return;
       } catch (err) {
         if (dispatchLoadId !== currentLoadId) return;
-        vscode.postMessage({
-          type: 'remoteHttpFallback',
-          webviewId: currentWebviewId,
-          loadId: dispatchLoadId,
-          reason: `preview frame decode failed: ${errorMessage(err)}`,
-        });
-        return;
+        // The host also sends geometry. Retry planes individually before any full-file fallback.
+        if (!msg.header) {
+          if (msg.hostOnly || viewerConfig.fullVolumePolicy === 'manual') {
+            loadingText.textContent = 'Preview unavailable. Reopen to retry.';
+            return;
+          }
+          vscode.postMessage({
+            type: 'remoteHttpFallback',
+            webviewId: currentWebviewId,
+            loadId: dispatchLoadId,
+            reason: `preview frame decode failed: ${errorMessage(err)}`,
+          });
+          return;
+        }
+        msg.axialSlice = msg.coronalSlice = msg.sagittalSlice = undefined;
       }
     }
 
@@ -4780,15 +4941,26 @@ window.addEventListener('message', async (e) => {
       });
     }
 
+    const target = images[activeImageIdx];
+    if (target) {
+      target.route = routeFromMessage(msg);
+      target.sourceVersion = msg.validationToken || currentLoadId;
+    }
     if (msg.header) {
       seedHostSliceCacheFromPreview(msg);
       showPartialPreviewFromMessage(msg, { fetchMissingSlices: true });
-      maybeScheduleFullVolume(0);
+      maybeScheduleFullVolume(activeImageIdx);
     } else {
       loadingText.textContent = 'Loading preview...';
       setupInteraction();
+      if (msg.hostOnly) {
+        loadingText.textContent = 'Host preview unavailable. Reopen to retry.';
+        finishHostLoad(dispatchLoadId, new Error('Host preview unavailable'));
+        return;
+      }
       void fetchPreviewData(fileUrl)
         .then((previewData) => {
+          if (currentLoadId !== dispatchLoadId) return;
           if (!previewData?.header) {
             vscode.postMessage({
               type: 'remoteHttpFallback',
@@ -4807,7 +4979,7 @@ window.addEventListener('message', async (e) => {
           loading.style.display = 'none';
           showSliceModeBadge();
           void refreshSlices(['axial', 'coronal', 'sagittal'], false).catch(() => {});
-          maybeScheduleFullVolume(0);
+          maybeScheduleFullVolume(activeImageIdx);
         })
         .catch((err) => {
           vscode.postMessage({
@@ -4843,7 +5015,7 @@ window.addEventListener('message', async (e) => {
         msg.axialSlice = toFloat32Array(decoded.slices?.axial, 'axial', decoded);
         msg.coronalSlice = toFloat32Array(decoded.slices?.coronal, 'coronal', decoded);
         msg.sagittalSlice = toFloat32Array(decoded.slices?.sagittal, 'sagittal', decoded);
-        if (previewSeq && previewSeq < remoteOrthoSeq) return;
+        if ((msg.loadId && msg.loadId !== currentLoadId) || (previewSeq && previewSeq < remoteOrthoSeq)) return;
       } catch {
         // A later slice fetch or the next ortho frame will fill the views.
         return;
@@ -4855,6 +5027,7 @@ window.addEventListener('message', async (e) => {
   }
 
   if (msg.type === 'preview') {
+    if (fullVolumeLoaded || timeIdx !== 0 || interactiveAxes.size > 0) return;
     directPreviewReceived = true;
     if (directPreviewTimer) {
       window.clearTimeout(directPreviewTimer);
@@ -4869,8 +5042,9 @@ window.addEventListener('message', async (e) => {
     // small chunks (2MB each) to avoid blocking the main thread with one
     // huge postMessage. We feed each chunk to a streaming DecompressionStream
     // and show early preview as soon as enough data is decompressed.
-    directPreviewReceived = true;
-    if (directPreviewTimer) {
+    const foreground = !msg.loadId || msg.loadId === currentLoadId;
+    if (foreground) directPreviewReceived = true;
+    if (foreground && directPreviewTimer) {
       window.clearTimeout(directPreviewTimer);
       directPreviewTimer = null;
     }
@@ -4885,27 +5059,40 @@ window.addEventListener('message', async (e) => {
     // which runs in the renderer's internal thread pool (non-blocking),
     // then reuse handleCachedVolume for rendering. This avoids pushing
     // the full decompressed volume across the SSH tunnel.
-    directPreviewReceived = true;
-    if (directPreviewTimer) {
+    const foreground = !msg.loadId || msg.loadId === currentLoadId;
+    if (foreground) directPreviewReceived = true;
+    if (foreground && directPreviewTimer) {
       window.clearTimeout(directPreviewTimer);
       directPreviewTimer = null;
     }
-    void handleCompressedVolume(msg);
+    handleChunkedVolume({
+      ...msg,
+      chunk: msg.compressedData,
+      index: 0,
+      total: 1,
+      isGzip: true,
+      fileSize: msg.compressedData.byteLength,
+    });
     return;
   }
 
   if (msg.type === 'cachedVolume') {
-    directPreviewReceived = true;
-    if (directPreviewTimer) {
+    const foreground = !msg.loadId || msg.loadId === currentLoadId;
+    if (foreground) directPreviewReceived = true;
+    if (foreground && directPreviewTimer) {
       window.clearTimeout(directPreviewTimer);
       directPreviewTimer = null;
     }
-    handleCachedVolume(msg);
+    try {
+      handleCachedVolume(msg);
+    } catch (err) {
+      finishHostLoad(msg.loadId || currentLoadId, err);
+    }
     return;
   }
 
   if (msg.type === 'lodData') {
-    handleLODData(msg);
+    if (timeIdx === 0 && !interactiveAxes.size && !fullVolumeLoaded) handleLODData(msg);
     return;
   }
 
@@ -4926,15 +5113,28 @@ window.addEventListener('message', async (e) => {
   directUrl = msg.directUrl || '';
   currentWebviewId = msg.webviewId || '';
   currentLoadId = msg.loadId || '';
-  // A new dispatch (local file, or a non-slice remote path) must not inherit
+  for (const [id, t] of transfers) {
+    t.abort(makeAbortError());
+    transfers.delete(id);
+  }
+  for (const id of waitingForVolume.keys()) finishHostLoad(id, makeAbortError());
+  images.length = 0;
+  activeImageIdx = 0;
+  timeIdx = 0;
+  header = null;
+  compareMode = false;
+  clearMeasurements();
+  // A new dispatch must not inherit
   // the previous image's host-relay routing.
   resetHostSliceState();
   remoteOrthoSeq = 0;
   hostSliceMode = false;
   hostSliceEntryId = '';
   const targetUrl = directUrl || fileUrl;
-  injectPreconnectHint(targetUrl);
-  void warmupConnection(targetUrl);
+  if (isWarmupable(targetUrl)) {
+    injectPreconnectHint(targetUrl);
+    void warmupConnection(targetUrl);
+  }
   fileName = msg.fileName;
   isGzip = !msg.hostParsed && fileName.endsWith('.gz');
   isRemoteSource = !!msg.isRemote;
@@ -4969,7 +5169,12 @@ window.addEventListener('message', async (e) => {
   // Send file hash to slice workers for IndexedDB cache key generation
   if (msg.fileName) {
     const fileSize = msg.fileSize || 0;
-    broadcastToSliceWorkers({ type: 'setFileHash', fileName: msg.fileName, fileSize });
+    broadcastToSliceWorkers({
+      type: 'setFileHash',
+      fileName: msg.fileName,
+      fileSize,
+      identity: fileUrl + '|' + (msg.validationToken || currentLoadId),
+    });
   }
 
   // Cache invalidation: if validation token changed, invalidate cached slices
@@ -4987,6 +5192,22 @@ window.addEventListener('message', async (e) => {
   if (cmapSelect && msg.defaultColormap) cmapSelect.value = msg.defaultColormap;
   renderColormapPreview();
 
+  images.push({
+    loadId: currentLoadId,
+    sourceVersion: msg.validationToken || currentLoadId,
+    header: null,
+    data: null,
+    name: fileName,
+    url: fileUrl,
+    directUrl,
+    min: 0,
+    max: 1,
+    slope: 1,
+    inter: 0,
+    colormap,
+    state: 'loading',
+    lastAccess: Date.now(),
+  });
   directPreviewReceived = false;
   if (msg.isRemoteSsh) {
     // Remote-SSH: startLocalLoad is dispatching the port-forwarded HTTP
@@ -5022,7 +5243,30 @@ function showSliceModeBadge(): void {
       'position:fixed;top:12px;right:12px;background:rgba(0,0,0,0.78);color:#ffd54f;padding:6px 12px;border-radius:6px;font-size:12px;font-family:monospace;z-index:9999;pointer-events:none;border:1px solid rgba(255,213,79,0.45);';
     document.body.appendChild(lowResBadge);
   }
-  lowResBadge.textContent = 'Preview · scrolling loads slices (full volume not downloaded)';
+  lowResBadge.textContent = 'Preview · ';
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.textContent = 'Load full volume';
+  button.title = 'Download the complete volume into memory';
+  button.style.cssText =
+    'pointer-events:auto;color:inherit;background:none;border:0;text-decoration:underline;cursor:pointer;font:inherit;padding:0';
+  button.onclick = async () => {
+    const img = images[activeImageIdx];
+    if (!img) return;
+    button.disabled = true;
+    button.textContent = 'Loading…';
+    try {
+      await ensureImageData(activeImageIdx, 'active', 'user');
+      if (images[activeImageIdx] === img && img.data) hideLowResBadge();
+    } catch (err) {
+      if (images[activeImageIdx] === img && !isAbortError(err))
+        showToast('Unable to load volume: ' + errorMessage(err));
+    } finally {
+      button.disabled = false;
+      button.textContent = 'Load full volume';
+    }
+  };
+  lowResBadge.append(button);
   lowResBadge.style.display = 'block';
 }
 
@@ -5074,17 +5318,17 @@ function extractAxialZ0(raw: Uint8Array, hdr: NiiHeader): Float32Array | null {
 function applyRemoteOrthoPreview(msg: PreviewData): void {
   if ((volumeData && fullVolumeLoaded) || (msg.url && msg.url !== fileUrl)) return;
   if (msg.validationToken && msg.validationToken !== remotePreviewToken) return;
-  // Scrolling transfers ownership of all planes to the interactive slice pipeline.
-  if (lastScrollTime >= remotePreviewStartedAt) return;
+  if (timeIdx !== 0) return;
   const hdr = (msg.header || header) as NiiHeader | null;
   if (!hdr) return;
   for (const axis of ['axial', 'coronal', 'sagittal'] as Axis[]) {
+    if (interactiveAxes.has(axis)) continue;
     const plane = toFloat32Array(msg[`${axis}Slice`], axis, msg);
     const w = axis === 'sagittal' ? hdr.ny : hdr.nx;
     const h = axis === 'axial' ? hdr.ny : hdr.nz;
     if (plane.length === w * h) {
-      setCurrentSlice(axis, plane, w, h, 1);
       sliceIdx[axis] = msg.sliceIdx?.[axis] ?? sliceIdx[axis];
+      setCurrentSlice(axis, plane, w, h, 1);
     }
   }
   if (msg.globalMax > msg.globalMin) {
@@ -5092,9 +5336,10 @@ function applyRemoteOrthoPreview(msg: PreviewData): void {
     globalMax = msg.globalMax;
   }
   const img = images[activeImageIdx];
-  if (img) {
+  if (img && currentSlices.axial && currentSlices.coronal && currentSlices.sagittal) {
     img.min = globalMin;
     img.max = globalMax;
+    img.previewIndex = { ...sliceIdx };
     img.preview = {
       axial: currentSlices.axial!.data,
       coronal: currentSlices.coronal!.data,
@@ -5172,6 +5417,7 @@ function showPartialPreviewFromMessage(msg: PreviewData, opts?: { fetchMissingSl
     img.slope = dataSlope;
     img.inter = dataInter;
     img.state = 'preview';
+    img.previewIndex = { ...sliceIdx };
     img.url = fileUrl;
     img.directUrl = directUrl;
     if (msg.preParsedHeader) img.preParsedHeader = msg.preParsedHeader;
@@ -5199,8 +5445,9 @@ function showPartialPreviewFromMessage(msg: PreviewData, opts?: { fetchMissingSl
       // host requests behind the full gzip scan (handleSlice waits for the
       // seekable cache) and duplicate that preview.
       const awaitOrthoPreview = typeof hostSliceMode !== 'undefined' && hostSliceMode && isGzip;
-      if (!awaitOrthoPreview) {
+      if (!awaitOrthoPreview || !currentSlices.axial) {
         const missing: Axis[] = [];
+        if (!currentSlices.axial) missing.push('axial');
         if (!currentSlices.coronal) missing.push('coronal');
         if (!currentSlices.sagittal) missing.push('sagittal');
         if (missing.length > 0) {
@@ -5226,22 +5473,7 @@ function handleDirectPreview(msg: PreviewData): void {
     }
     directPreviewReceived = true;
 
-    images.length = 0;
-    images.push({
-      header: null,
-      data: null,
-      min: 0,
-      max: 1,
-      name: fileName,
-      url: fileUrl,
-      directUrl: directUrl,
-      slope: 1,
-      inter: 0,
-      colormap: colormap,
-      state: 'loading',
-      lastAccess: Date.now(),
-    });
-    activeImageIdx = 0;
+    const source = currentLoadId;
     publishPerfMonitor();
 
     loadingText.textContent = 'Streaming from remote...';
@@ -5251,6 +5483,7 @@ function handleDirectPreview(msg: PreviewData): void {
     if (deferFullVolume) {
       void fetchPreviewData()
         .then((previewData) => {
+          if (source !== currentLoadId || fullVolumeLoaded) return;
           if (previewData && previewData.header) {
             applyPreviewData(previewData);
             setPrimaryImageFromPreview(previewData);
@@ -5267,7 +5500,7 @@ function handleDirectPreview(msg: PreviewData): void {
       return;
     }
 
-    void ensureImageData(0, 'active').catch((err) => {
+    void ensureImageData(activeImageIdx, 'active').catch((err) => {
       if (!isAbortError(err)) {
         loadingText.textContent = 'Error: ' + errorMessage(err);
       }
@@ -5281,7 +5514,7 @@ function handleDirectPreview(msg: PreviewData): void {
   // an image before the full volume (which may never be downloaded).
   if (msg.partialPreview) {
     showPartialPreviewFromMessage(msg, { fetchMissingSlices: deferFullVolume });
-    if (!deferFullVolume) maybeScheduleFullVolume(0);
+    if (!deferFullVolume) maybeScheduleFullVolume(activeImageIdx);
     return;
   }
 
@@ -5322,431 +5555,161 @@ function handleDirectPreview(msg: PreviewData): void {
   updateProgress(0.5);
   setupInteraction();
 
-  maybeScheduleFullVolume(0);
+  maybeScheduleFullVolume(activeImageIdx);
 }
 
-/**
- * Remote-SSH compressed-volume handler.
- *
- * The extension host (running on the remote server) read the .nii.gz file
- * WITHOUT decompressing and shipped the compressed bytes here via
- * postMessage. We decompress locally with the browser-native
- * DecompressionStream (runs in the renderer's internal thread pool,
- * non-blocking), then hand the decompressed volume to the existing
- * handleCachedVolume rendering pipeline.
- *
- * This avoids pushing the full DECOMPRESSED volume across the SSH tunnel
- * — only the 3-5x smaller compressed payload crosses the network.
- */
-
-/**
- * Remote-SSH chunked volume handler.
- *
- * The extension host sends the compressed .nii.gz in 2MB chunks (via
- * separate postMessage calls) to avoid blocking its main thread with
- * one huge structured-clone. We feed each chunk IN ORDER to a streaming
- * DecompressionStream, collect the decompressed output, and render once
- * complete. Early preview is shown as soon as the header is parseable.
- */
-async function handleChunkedVolume(msg: ChunkedVolumeMessage): Promise<void> {
-  // First chunk: initialize streaming decompression state
-  if (msg.index === 0) {
-    // Abort any previous chunked transfer (user switched files)
-    if (chunkedState?.controller) {
-      try {
-        chunkedState.controller.close();
-      } catch {
-        /* already closed */
-      }
+// Host-relayed gzip and uncompressed .nii share one assembler. A background
+// load may complete while another image owns the visible canvas.
+function handleChunkedVolume(msg: ChunkedVolumeMessage): void {
+  const loadId = msg.loadId || currentLoadId;
+  try {
+    let transfer = transfers.get(loadId);
+    if (!transfer) {
+      transfer = new RelayTransfer({ ...msg, loadId });
+      transfers.set(loadId, transfer);
+      void readRelayedVolume(transfer, msg.perfExtTiming);
     }
-    chunkedState = {
-      total: msg.total,
-      received: 0,
-      nextExpected: 0,
-      pending: new Map(),
-      controller: null,
-      decompressedChunks: [],
-      decompressedLen: 0,
-      header: null,
-      fileName: msg.fileName,
-      fileSize: msg.fileSize,
-      validationToken: msg.validationToken,
-      receiveTime: performance.now(),
-      generation: ++chunkedGeneration,
-      earlyPreviewSent: false,
-    };
-
-    loadingText.textContent = 'Streaming volume...';
-    updateProgress(0.05, 'Streaming volume...');
-
-    // Create a ReadableStream that we'll feed chunks to.
-    // The DecompressionStream pipes it to decompressed output.
-    const compressedStream = new ReadableStream<Uint8Array>({
-      start(controller) {
-        chunkedState!.controller = controller;
-      },
-    });
-
-    // Non-gzip fallback (raw .nii over chunked postMessage): the bytes
-    // are already decompressed — feed the collector directly.
-    const useGzip = msg.isGzip !== false;
-    let decompressedStream: ReadableStream<Uint8Array> = compressedStream;
-    if (useGzip) {
-      // The DOM lib types DecompressionStream as BufferSource -> BufferSource;
-      // every chunk fed here is already Uint8Array.
-      const ds = new DecompressionStream('gzip') as TransformStream<Uint8Array, Uint8Array>;
-      decompressedStream = compressedStream.pipeThrough(ds);
-    }
-    void readDecompressedStream(decompressedStream);
-  }
-
-  if (!chunkedState) return;
-
-  // Cache perfExtTiming for readDecompressedStream (runs in separate async context)
-  if (msg.perfExtTiming) msg_perfExtTimingCache = msg.perfExtTiming;
-
-  const chunkData = new Uint8Array(msg.chunk);
-  chunkedState.received++;
-
-  // Feed chunks to the decompressor IN ORDER (postMessage preserves order,
-  // but we guard against reordering just in case)
-  if (msg.index === chunkedState.nextExpected) {
-    chunkedState.controller?.enqueue(chunkData);
-    chunkedState.nextExpected++;
-    // Flush any pending chunks that arrived early
-    while (chunkedState.pending.has(chunkedState.nextExpected)) {
-      const pending = chunkedState.pending.get(chunkedState.nextExpected)!;
-      chunkedState.pending.delete(chunkedState.nextExpected);
-      chunkedState.controller?.enqueue(new Uint8Array(pending));
-      chunkedState.nextExpected++;
-    }
-  } else {
-    chunkedState.pending.set(msg.index, msg.chunk);
-  }
-
-  updateProgress(
-    0.05 + 0.35 * (chunkedState.received / chunkedState.total),
-    `Streaming volume... ${chunkedState.received}/${chunkedState.total} chunks`,
-  );
-
-  // Last chunk: close the stream so the decompressor can finish
-  if (chunkedState.received === chunkedState.total) {
-    chunkedState.controller?.close();
+    const fraction = transfer.push({ ...msg, loadId });
+    if (loadId === currentLoadId) updateProgress(0.05 + 0.55 * fraction, 'Streaming volume...');
+  } catch (err) {
+    transfers.get(loadId)?.abort(err);
+    transfers.delete(loadId);
+    finishHostLoad(loadId, err);
   }
 }
 
-/**
- * Background reader for the decompressed stream. Collects chunks,
- * parses the NIfTI header as soon as enough data is available, and
- * renders the full volume when decompression completes.
- */
-async function readDecompressedStream(decompressedStream: ReadableStream<Uint8Array>): Promise<void> {
-  const reader = decompressedStream.getReader();
-  const state = chunkedState;
-  if (!state) return;
-  const myGeneration = state.generation;
-
+async function readRelayedVolume(transfer: RelayTransfer, timing?: Record<string, unknown>): Promise<void> {
+  const { loadId, isGzip } = transfer.info;
+  const reader = transfer.body.getReader();
+  const start = performance.now();
+  let h: NiiHeader | null = null,
+    offset = 0,
+    prefix: Uint8Array[] = [],
+    payload: Uint8Array | null = null;
+  let previewSent = false;
   try {
     for (;;) {
       const { done, value } = await reader.read();
+      if (transfers.get(loadId) !== transfer) return;
+      if (!h) {
+        if (value) {
+          prefix.push(value);
+          offset += value.byteLength;
+        }
+        if (!done && offset < 544) continue;
+        const initial = concatUint8Chunks(prefix, offset);
+        h = parseNiiHeader(initial.buffer as ArrayBuffer, isGzip);
+        const bytes = volumeLayout(h, Number.MAX_SAFE_INTEGER).bytes;
+        payload = new Uint8Array(h.voxOffset + bytes);
+        payload.set(initial.subarray(0, payload.byteLength));
+        prefix = [];
+      } else if (value && payload) {
+        // Ignore padding after the declared voxel range.
+        if (offset < payload.byteLength) payload.set(value.subarray(0, payload.byteLength - offset), offset);
+        offset += value.byteLength;
+      }
       if (done) break;
-      // Stale check: user switched files, abandon this decompression
-      if (!chunkedState || chunkedState.generation !== myGeneration) return;
-      const chunk = value as Uint8Array;
-      state.decompressedChunks.push(chunk);
-      state.decompressedLen += chunk.byteLength;
-
-      // Parse header as soon as we have enough data (NIfTI v1=348, v2=544)
-      if (!state.header && state.decompressedLen >= 544) {
-        const buf = concatUint8Chunks(state.decompressedChunks, state.decompressedLen);
-        state.header = parseNiiHeader(buf.buffer as ArrayBuffer, true);
-        if (state.header) {
-          updateProgress(0.5, 'Decompressing volume...');
-        }
-      }
-
-      // Paint z=0 as soon as the first axial slice is decompressed.
-      if (state.header && !state.earlyPreviewSent) {
-        const needed = state.header.voxOffset + state.header.nx * state.header.ny * state.header.bytesPerVoxel;
-        if (state.decompressedLen >= needed) {
-          const buf = concatUint8Chunks(state.decompressedChunks, state.decompressedLen);
-          const axial = extractAxialZ0(buf, state.header);
-          if (axial) {
-            state.earlyPreviewSent = true;
-            let mn = Infinity,
-              mx = -Infinity;
-            for (let i = 0; i < axial.length; i++) {
-              if (axial[i] < mn) mn = axial[i];
-              if (axial[i] > mx) mx = axial[i];
-            }
-            if (mn === mx) mx = mn + 1;
-            showPartialPreviewFromMessage(
-              {
-                header: state.header,
-                axialSlice: axial,
-                coronalSlice: new Float32Array(0),
-                sagittalSlice: new Float32Array(0),
-                globalMin: mn,
-                globalMax: mx,
-                slope: state.header.scl_slope || 1,
-                inter: state.header.scl_inter || 0,
-                sliceIdx: {
-                  axial: 0,
-                  coronal: Math.floor(state.header.ny / 2),
-                  sagittal: Math.floor(state.header.nx / 2),
-                },
-                partialPreview: true,
-              },
-              { fetchMissingSlices: false },
-            );
-          }
+      if (
+        !previewSent &&
+        payload &&
+        currentLoadId === loadId &&
+        !header &&
+        offset >= h.voxOffset + h.nx * h.ny * h.bytesPerVoxel
+      ) {
+        const axial = extractAxialZ0(payload, h);
+        if (axial) {
+          previewSent = true;
+          showPartialPreviewFromMessage({
+            header: h,
+            axialSlice: axial,
+            globalMin: 0,
+            globalMax: 0,
+            slope: h.scl_slope || 1,
+            inter: h.scl_inter || 0,
+            sliceIdx: { axial: 0, coronal: Math.floor(h.ny / 2), sagittal: Math.floor(h.nx / 2) },
+            partialPreview: true,
+          });
         }
       }
     }
-
-    // Final stale check before rendering
-    if (!chunkedState || chunkedState.generation !== myGeneration) return;
-
-    if (!state.header) {
-      loadingText.textContent = 'Error: could not parse NIfTI header from decompressed stream';
-      return;
-    }
-
-    // Assemble the full decompressed buffer
-    const full = concatUint8Chunks(state.decompressedChunks, state.decompressedLen);
-
-    // Compute volume statistics (min/max)
-    const stats = computeVolumeStatsWebview(full, state.header);
-
-    // Float64 → Float32 downcast
-    let voxelBuffer: ArrayBuffer = full.buffer as ArrayBuffer;
-    let voxOffset = state.header.voxOffset;
-    let datatype = state.header.datatype;
-    let bytesPerVoxel = state.header.bytesPerVoxel;
-    if (datatype === 64) {
-      const n = state.header.nx * state.header.ny * state.header.nz;
-      const src = new Float64Array(full.buffer, full.byteOffset + state.header.voxOffset, n);
-      const f32 = new Float32Array(n);
-      for (let i = 0; i < n; i++) f32[i] = src[i];
-      voxelBuffer = f32.buffer;
-      voxOffset = 0;
-      datatype = 16;
-      bytesPerVoxel = 4;
-    }
-
-    updateProgress(0.85, 'Rendering...');
-
-    // Reuse the existing rendering pipeline
-    const nFinal = state.header.nx * state.header.ny * state.header.nz;
+    if (!payload || offset < payload.byteLength || !h) throw new Error('Truncated relayed volume');
+    const stats = computeVolumeStatsWebview(payload, h);
     handleCachedVolume({
-      header: { ...state.header, datatype, bytesPerVoxel, bitpix: bytesPerVoxel * 8, voxOffset },
-      voxelData: voxelBuffer,
-      voxOffset,
-      voxelLength: nFinal * bytesPerVoxel,
-      datatype,
+      loadId,
+      header: h,
+      voxelData: payload.buffer,
+      voxOffset: h.voxOffset,
+      datatype: h.datatype,
+      voxelLength: payload.byteLength - h.voxOffset,
       globalMin: stats.min,
       globalMax: stats.max,
-      slope: state.header.scl_slope || 1,
-      inter: state.header.scl_inter || 0,
-      sliceIdx: {
-        axial: Math.floor(state.header.nz / 2),
-        coronal: Math.floor(state.header.ny / 2),
-        sagittal: Math.floor(state.header.nx / 2),
-      },
-      perfExtTiming: {
-        ...(msg_perfExtTimingCache || {}),
-        isRemoteSSH: true,
-        path: 'remote-ssh-chunked',
-        webviewDecompressMs: +(performance.now() - state.receiveTime).toFixed(1),
-      },
-      perfVoxelBytes: nFinal * bytesPerVoxel,
+      slope: h.scl_slope || 1,
+      inter: h.scl_inter || 0,
+      sliceIdx: { axial: Math.floor(h.nz / 2), coronal: Math.floor(h.ny / 2), sagittal: Math.floor(h.nx / 2) },
+      perfExtTiming: { ...timing, isRemoteSSH: true, webviewDecompressMs: performance.now() - start },
+      perfVoxelBytes: payload.byteLength - h.voxOffset,
     });
-
-    chunkedState = null; // free state
   } catch (err) {
-    loadingText.textContent = 'Error: ' + ((err as Error)?.message || String(err));
-    chunkedState = null;
+    if (transfers.get(loadId) === transfer) finishHostLoad(loadId, err);
+  } finally {
+    if (transfers.get(loadId) === transfer) transfers.delete(loadId);
+    transfer.abort(makeAbortError());
+    reader.releaseLock();
   }
-}
-
-// Cache for perfExtTiming from the last chunked message (readDecompressedStream
-// runs in a separate async context and can't access the msg parameter).
-let msg_perfExtTimingCache: Record<string, unknown> | null = null;
-
-async function handleCompressedVolume(msg: CompressedVolumeMessage): Promise<void> {
-  const receiveTime = performance.now();
-  const compressed = new Uint8Array(msg.compressedData as ArrayBuffer);
-  const extTiming = msg.perfExtTiming || {};
-
-  // Feature detection: DecompressionStream is available in all modern
-  // Chromium/WebView2 builds (VS Code's webview engine). If absent
-  // (ancient runtime), fall back to the HTTP-proxy preview path.
-  const hasNativeDecompress = typeof DecompressionStream !== 'undefined';
-  if (!hasNativeDecompress) {
-    fallbackToHttpPreview();
-    return;
-  }
-
-  loadingText.textContent = 'Decompressing volume...';
-  updateProgress(0.3, 'Decompressing volume...');
-
-  // Read gzip ISIZE (uncompressed size, little-endian uint32 in the last
-  // 4 bytes) to pre-allocate the output buffer. This avoids the O(n)
-  // chunks-array + final concat memcpy that dominates large-file loads.
-  let preAlloc: Uint8Array | null = null;
-  let writeOffset = 0;
-  if (compressed.length >= 8) {
-    const tail = compressed.length - 4;
-    const isize =
-      compressed[tail] | (compressed[tail + 1] << 8) | (compressed[tail + 2] << 16) | (compressed[tail + 3] >>> 0);
-    // Sanity: 1KB..4GB, and not absurdly larger than compressed * 50
-    if (isize >= 1024 && isize <= 0xffffffff && isize < compressed.length * 50) {
-      try {
-        preAlloc = new Uint8Array(isize);
-      } catch {
-        /* OOM → fall back to chunks */
-      }
-    }
-  }
-  const chunks: Uint8Array[] = [];
-  let totalLen = 0;
-
-  // Browser-native streaming inflate. The actual DEFLATE work runs off
-  // the main thread in the renderer's compression service, so UI stays
-  // responsive; we only do lightweight memcpy + header parse per chunk.
-  const ds = new DecompressionStream('gzip');
-  const resp = new Response(compressed);
-  const decompressedStream = resp.body!.pipeThrough(ds);
-  const reader = (decompressedStream as ReadableStream<Uint8Array>).getReader();
-
-  let header: NiiHeader | null = null;
-  let earlyPreviewSent = false;
-
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    const chunk = value as Uint8Array;
-
-    if (preAlloc) {
-      if (writeOffset + chunk.byteLength <= preAlloc.length) {
-        preAlloc.set(chunk, writeOffset);
-        writeOffset += chunk.byteLength;
-      } else {
-        // Overflow (ISIZE lied or multi-stream) → fall back to chunk list
-        if (writeOffset > 0) chunks.push(preAlloc.subarray(0, writeOffset));
-        chunks.push(chunk);
-        preAlloc = null;
-      }
-    } else {
-      chunks.push(chunk);
-    }
-    totalLen += chunk.byteLength;
-
-    // Parse header once we have enough bytes (NIfTI v1=348, v2=544).
-    if (!header && totalLen >= 544) {
-      const view = preAlloc ? preAlloc.subarray(0, Math.min(totalLen, preAlloc.length)) : concatUint8Chunks(chunks);
-      header = parseNiiHeader(view.buffer as ArrayBuffer, true);
-      if (header) updateProgress(0.5, 'Reading volume data...');
-    }
-
-    if (header && !earlyPreviewSent) {
-      const needed = header.voxOffset + header.nx * header.ny * header.bytesPerVoxel;
-      if (totalLen >= needed) {
-        const view = preAlloc ? preAlloc.subarray(0, Math.min(totalLen, preAlloc.length)) : concatUint8Chunks(chunks);
-        const axial = extractAxialZ0(view, header);
-        if (axial) {
-          earlyPreviewSent = true;
-          let mn = Infinity,
-            mx = -Infinity;
-          for (let i = 0; i < axial.length; i++) {
-            if (axial[i] < mn) mn = axial[i];
-            if (axial[i] > mx) mx = axial[i];
-          }
-          if (mn === mx) mx = mn + 1;
-          showPartialPreviewFromMessage(
-            {
-              header,
-              axialSlice: axial,
-              coronalSlice: new Float32Array(0),
-              sagittalSlice: new Float32Array(0),
-              globalMin: mn,
-              globalMax: mx,
-              slope: header.scl_slope || 1,
-              inter: header.scl_inter || 0,
-              sliceIdx: { axial: 0, coronal: Math.floor(header.ny / 2), sagittal: Math.floor(header.nx / 2) },
-              partialPreview: true,
-            },
-            { fetchMissingSlices: false },
-          );
-        }
-      }
-    }
-  }
-
-  if (!header) {
-    fallbackToHttpPreview();
-    return;
-  }
-
-  // Assemble the full decompressed buffer
-  let full: Uint8Array;
-  if (preAlloc) {
-    full = writeOffset === totalLen ? preAlloc : preAlloc.subarray(0, totalLen);
-  } else {
-    full = concatUint8Chunks(chunks, totalLen);
-  }
-
-  // Stats (min/max) via typed-array fast path with sampling — mirrors
-  // the extension host's computeVoxelStats so window/level matches.
-  const stats = computeVolumeStatsWebview(full, header);
-
-  // Float64 → Float32 downcast (visualization only; halves memory).
-  // full is always backed by a regular ArrayBuffer (we allocate it via
-  // new Uint8Array(isize) or concatUint8Chunks), so the cast is sound.
-  let voxelBuffer: ArrayBuffer = full.buffer as ArrayBuffer;
-  let voxOffset = header.voxOffset;
-  let datatype = header.datatype;
-  let bytesPerVoxel = header.bytesPerVoxel;
-  if (datatype === 64) {
-    const n = header.nx * header.ny * header.nz;
-    const src = new Float64Array(full.buffer, full.byteOffset + header.voxOffset, n);
-    const f32 = new Float32Array(n);
-    for (let i = 0; i < n; i++) f32[i] = src[i];
-    voxelBuffer = f32.buffer;
-    voxOffset = 0;
-    datatype = 16;
-    bytesPerVoxel = 4;
-  }
-
-  updateProgress(0.7, 'Rendering...');
-
-  // Reuse the existing rendering pipeline by constructing a message
-  // with the same shape handleCachedVolume expects.
-  const nFinal = header.nx * header.ny * header.nz;
-  handleCachedVolume({
-    header: { ...header, datatype, bytesPerVoxel, bitpix: bytesPerVoxel * 8, voxOffset },
-    voxelData: voxelBuffer,
-    voxOffset,
-    voxelLength: nFinal * bytesPerVoxel,
-    datatype,
-    globalMin: stats.min,
-    globalMax: stats.max,
-    slope: header.scl_slope || 1,
-    inter: header.scl_inter || 0,
-    sliceIdx: {
-      axial: Math.floor(header.nz / 2),
-      coronal: Math.floor(header.ny / 2),
-      sagittal: Math.floor(header.nx / 2),
-    },
-    perfExtTiming: {
-      ...extTiming,
-      webviewDecompressMs: +(performance.now() - receiveTime).toFixed(1),
-    },
-    perfVoxelBytes: nFinal * bytesPerVoxel,
-  });
 }
 
 function handleCachedVolume(msg: CachedVolumeMessage): void {
+  const loadId = msg.loadId || currentLoadId;
+  const target = images.find((im) => im.loadId === loadId);
+  if (loadId !== currentLoadId && !target) return;
+  const data = msg.voxelData;
+  const raw =
+    data instanceof ArrayBuffer
+      ? new Uint8Array(data)
+      : ArrayBuffer.isView(data)
+        ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+        : Array.isArray(data)
+          ? new Uint8Array(new Float32Array(data).buffer)
+          : null;
+  if (!raw) throw new Error('Missing voxel data');
+  const off = data instanceof ArrayBuffer ? (msg.voxOffset ?? 0) : 0;
+  const expected = volumeLayout(msg.header, raw.byteLength, off).bytes;
+  if (msg.voxelLength !== undefined && msg.voxelLength !== expected)
+    throw new Error('Incorrect voxel length for the declared dimensions');
+  const decoded = volumeView(raw, msg.header, off);
+  const img: VolumeImage = target ?? {
+    loadId,
+    header: null,
+    data: null,
+    min: 0,
+    max: 1,
+    slope: 1,
+    inter: 0,
+    name: fileName,
+    url: fileUrl,
+    directUrl,
+    colormap,
+    state: 'loading',
+    lastAccess: Date.now(),
+  };
+  Object.assign(img, {
+    data: decoded,
+    header: msg.header,
+    min: msg.globalMin,
+    max: msg.globalMax,
+    slope: msg.slope || 1,
+    inter: msg.inter || 0,
+    state: 'ready',
+    lastAccess: Date.now(),
+  });
+  if (!target) images.push(img);
+  finishHostLoad(loadId);
+  if (loadId !== currentLoadId) {
+    updateImagePicker();
+    return;
+  }
+  activeImageIdx = images.indexOf(img);
+  clearFastPathWatchdog();
   // Webview performance.now() origin differs from extension host origin,
   // so we cannot subtract extension sendTime from webview receiveTime.
   // Instead, we measure the webview-internal interval (receive → render done)
@@ -5758,7 +5721,7 @@ function handleCachedVolume(msg: CachedVolumeMessage): void {
   // (background relay). Retire the relay so scrolling switches to the
   // in-memory volume, and keep the slice position the user is looking at
   // instead of jumping to the message's defaults.
-  const wasSliceRelay = hostSliceMode;
+  const wasSliceRelay = hostSliceMode && !!header;
   if (hostSliceMode) {
     resetHostSliceState();
     hostSliceMode = false;
@@ -5785,113 +5748,19 @@ function handleCachedVolume(msg: CachedVolumeMessage): void {
     }
   }
 
-  const datatype = msg.datatype || 16;
-  let voxelBuffer: ArrayBuffer | null = null;
-  let voxOffset = 0; // byte offset within voxelBuffer where voxel data starts
-  const voxelData = msg.voxelData;
-  if (voxelData instanceof ArrayBuffer) {
-    voxelBuffer = voxelData;
-    voxOffset = msg.voxOffset || 0;
-  } else if (ArrayBuffer.isView(voxelData)) {
-    // Legacy path: caller passed a typed-array view. Slice it out.
-    voxelBuffer = voxelData.buffer.slice(
-      voxelData.byteOffset,
-      voxelData.byteOffset + voxelData.byteLength,
-    ) as ArrayBuffer;
-    voxOffset = 0;
-  } else if (Array.isArray(voxelData)) {
-    const f32 = new Float32Array(voxelData);
-    voxelBuffer = f32.buffer.slice(f32.byteOffset, f32.byteOffset + f32.byteLength) as ArrayBuffer;
-    voxOffset = 0;
-  } else if (voxelData && typeof voxelData === 'object' && 'byteLength' in voxelData) {
-    try {
-      const record = voxelData as Record<number, number>;
-      const keys = Object.keys(record);
-      if (keys.length > 0) {
-        const arr = new Uint8Array(keys.length);
-        for (let i = 0; i < keys.length; i++) arr[i] = record[i];
-        voxelBuffer = arr.buffer;
-        voxOffset = 0;
-      }
-    } catch {
-      /* optional API unavailable */
-    }
+  volumeData = decoded;
+  fullVolumeLoaded = true;
+  timeIdx = Math.min(timeIdx, Math.max(0, (header.nt || 1) - 1));
+  sliceRenderCache.clear();
+  compareRenderer.clearCaches();
+  for (const axis of ['axial', 'coronal', 'sagittal'] as const) {
+    glRenderers[axis]?.clearVolume3D();
+    webgpuRenderers[axis]?.clearVolume3D();
   }
-
-  if (voxelBuffer) {
-    // Use the voxelLength if provided to compute element count precisely;
-    // otherwise infer from (buffer - voxOffset) / elemSize.
-    const elemSize =
-      datatype === 64
-        ? 8
-        : datatype === 8 || datatype === 16 || datatype === 768
-          ? 4
-          : datatype === 4 || datatype === 512
-            ? 2
-            : 1;
-    const voxelBytes = msg.voxelLength !== undefined ? msg.voxelLength : voxelBuffer.byteLength - voxOffset;
-    const elemCount = (voxelBytes / elemSize) | 0;
-    switch (datatype) {
-      case 2:
-        volumeData = new Uint8Array(voxelBuffer, voxOffset, elemCount);
-        break;
-      case 4:
-        volumeData = new Int16Array(voxelBuffer, voxOffset, elemCount);
-        break;
-      case 8:
-        volumeData = new Int32Array(voxelBuffer, voxOffset, elemCount);
-        break;
-      case 16:
-        volumeData = new Float32Array(voxelBuffer, voxOffset, elemCount);
-        break;
-      case 64:
-        volumeData = new Float64Array(voxelBuffer, voxOffset, elemCount);
-        break;
-      case 256:
-        volumeData = new Int8Array(voxelBuffer, voxOffset, elemCount);
-        break;
-      case 512:
-        volumeData = new Uint16Array(voxelBuffer, voxOffset, elemCount);
-        break;
-      case 768:
-        volumeData = new Uint32Array(voxelBuffer, voxOffset, elemCount);
-        break;
-      default:
-        volumeData = new Float32Array(voxelBuffer, voxOffset, elemCount);
-        break;
-    }
-    fullVolumeLoaded = true;
-
-    // Track memory usage
-    totalVolumeBytes = volumeData.byteLength;
-    workerCopyBytes = volumeData.byteLength; // would be duplicated in workers without SAB
-    sharedBufferBytes = 0;
-
-    // Create SharedArrayBuffer for slice workers (CPU fallback path only)
-    // GPU 3D texture path doesn't need SAB — shader handles everything
-    if (header && volumeData) {
-      sharedVolumeBuffer = createSharedVolumeBuffer(volumeData);
-      if (sharedVolumeBuffer) {
-        sharedBufferBytes = sharedVolumeBuffer.byteLength;
-        workerCopyBytes = 0; // workers no longer need their own copy
-        broadcastToSliceWorkers({
-          type: 'sharedVolume',
-          buffer: sharedVolumeBuffer,
-          nx: header.nx,
-          ny: header.ny,
-          nz: header.nz,
-          slope: dataSlope,
-          inter: dataInter,
-          datatype: msg.datatype || 16,
-        });
-      }
-    }
-  }
-
-  if (!voxelBuffer || !volumeData) {
-    fallbackToHttpPreview();
-    return;
-  }
+  totalVolumeBytes = decoded.byteLength;
+  sharedBufferBytes = workerCopyBytes = 0;
+  tryUploadVolume3D();
+  sharedBufferBytes = sharedVolumeBuffer?.byteLength ?? 0;
 
   // Keep default window/level [0, 1] range on initial load
   // User can click "Auto Contrast" button to apply data-driven W/L
@@ -5906,42 +5775,7 @@ function handleCachedVolume(msg: CachedVolumeMessage): void {
   initialWindowWidth = windowWidth;
   initialWindowLevel = windowLevel;
 
-  if (pendingAddImageIdx >= 0 && pendingAddImageIdx < images.length) {
-    const existingCmap = images[pendingAddImageIdx]?.colormap ?? colormap;
-    images[pendingAddImageIdx] = {
-      header: msg.header,
-      data: volumeData,
-      min: msg.globalMin,
-      max: msg.globalMax,
-      name: fileName,
-      url: fileUrl,
-      directUrl: directUrl,
-      slope: msg.slope || 1,
-      inter: msg.inter || 0,
-      colormap: existingCmap,
-      state: volumeData ? 'ready' : 'preview',
-      lastAccess: Date.now(),
-    };
-    activeImageIdx = pendingAddImageIdx;
-    pendingAddImageIdx = -1;
-  } else {
-    images.length = 0;
-    images.push({
-      header: msg.header,
-      data: volumeData,
-      min: msg.globalMin,
-      max: msg.globalMax,
-      name: fileName,
-      url: fileUrl,
-      directUrl: directUrl,
-      slope: msg.slope || 1,
-      inter: msg.inter || 0,
-      colormap: colormap,
-      state: volumeData ? 'ready' : 'preview',
-      lastAccess: Date.now(),
-    });
-    activeImageIdx = 0;
-  }
+  evictInactiveImageData([activeImageIdx]);
   publishPerfMonitor();
 
   updateFileInfo();
@@ -5956,7 +5790,7 @@ function handleCachedVolume(msg: CachedVolumeMessage): void {
   if (headerPanelVisible) updateHeaderPanel();
 
   if (!volumeData) {
-    maybeScheduleFullVolume(0);
+    maybeScheduleFullVolume(activeImageIdx);
   }
 
   // ── Performance report ──
@@ -6113,8 +5947,8 @@ function setPrimaryImageFromDirectPreview(
   coronal: Float32Array,
   sagittal: Float32Array,
 ): void {
-  images.length = 0;
-  images.push({
+  images[activeImageIdx] = {
+    ...images[activeImageIdx],
     header: msg.header,
     data: null,
     min: msg.globalMin,
@@ -6129,17 +5963,18 @@ function setPrimaryImageFromDirectPreview(
     state: 'preview',
     lastAccess: Date.now(),
     preParsedHeader: msg.preParsedHeader || undefined,
-  });
-  activeImageIdx = 0;
+  };
   publishPerfMonitor();
 }
 
 async function fallbackToHttpPreview(): Promise<void> {
+  const source = currentLoadId;
   try {
     loadingText.textContent = 'Loading preview...';
     updateProgress(0.01, 'Fetching preview...', 'Preview');
 
     await ensureAllSliceWorkers();
+    if (source !== currentLoadId || fullVolumeLoaded) return;
     if (slicePool) {
       slicePool.setErrorHandler((err) => {
         loadingText.textContent = 'Worker error: ' + (err.message || 'unknown');
@@ -6148,6 +5983,7 @@ async function fallbackToHttpPreview(): Promise<void> {
 
     try {
       const previewData = await fetchPreviewData();
+      if (source !== currentLoadId || fullVolumeLoaded) return;
       if (previewData && previewData.header && previewData.slices) {
         applyPreviewData(previewData);
         setPrimaryImageFromPreview(previewData);
@@ -6158,16 +5994,23 @@ async function fallbackToHttpPreview(): Promise<void> {
         loading.style.display = 'none';
         updateProgress(0.5);
         setupInteraction();
-        maybeScheduleFullVolume(0);
+        maybeScheduleFullVolume(activeImageIdx);
         return;
       }
     } catch {
       /* optional preview path unavailable */
     }
 
-    loadFullVolume();
+    if (source !== currentLoadId || fullVolumeLoaded) return;
+    if (viewerConfig.fullVolumePolicy === 'manual' && isRemoteSource) {
+      showSliceModeBadge();
+      loadingText.textContent = 'Preview unavailable. Load the full volume to continue.';
+      return;
+    }
+    await ensureImageData(activeImageIdx, 'active', 'auto');
   } catch (err) {
-    loadingText.textContent = 'Error: ' + errorMessage(err);
+    if (source === currentLoadId && !fullVolumeLoaded && !isAbortError(err))
+      loadingText.textContent = 'Error: ' + errorMessage(err);
   }
 }
 
@@ -6191,195 +6034,109 @@ function hideLowResBadge() {
   if (lowResBadge) lowResBadge.style.display = 'none';
 }
 
-function loadFullVolume() {
-  let previewReceived = false;
-  let volumeReceived = false;
-
-  workerStreamListener = (d) => {
-    if (d.type === 'progress') {
-      updateProgress(0.5 + (d.value ?? 0) * 0.5, undefined, d.stage ? `${d.stage}...` : undefined);
-      return;
-    }
-    if (d.type === 'error') {
-      const loadingText = document.getElementById('loading-text');
-      if (loadingText) loadingText.textContent = 'Error: ' + d.error;
-      return;
-    }
-    if (d.type === 'previewVolume') {
-      // Stage 1 low-res preview: a complete strided sub-sampled volume
-      // already decoded by the proxy. Render all three orthogonal views
-      // immediately and surface a badge; the full-resolution `volume`
-      // message will replace it when download/decompress finishes.
-      if (volumeReceived) return; // full volume already shown
-      if (isLowResPreview) return; // badge already up
-      header = d.header;
-      computeViewFlips();
-      globalMin = d.globalMin;
-      globalMax = d.globalMax;
-      dataSlope = d.slope || 1;
-      dataInter = d.inter || 0;
-      volumeData = d.voxelData!;
-
-      // Center slices within the low-res volume
-      const h = d.header;
-      sliceIdx.axial = Math.floor(h.nz / 2);
-      sliceIdx.coronal = Math.floor(h.ny / 2);
-      sliceIdx.sagittal = Math.floor(h.nx / 2);
-
-      initialWindowWidth = windowWidth;
-      initialWindowLevel = windowLevel;
-
-      updateFileInfo();
-      updateSliderValues();
-
-      const loading = document.getElementById('loading');
-      if (loading) loading.style.display = 'none';
-      renderAllViews();
-      setupInteraction();
-      showLowResBadge(d.factor || 4);
-      return;
-    }
-    if (d.type === 'preview') {
-      if (previewReceived) return;
-      previewReceived = true;
-      // Partial early preview (axial z=0 only) is not user-ready; keep loading visible.
-      if (d.partialPreview) {
-        showPartialPreviewFromMessage(d, { fetchMissingSlices: false });
-        return;
-      }
-      if (!header) {
-        header = d.header;
-        computeViewFlips();
-        globalMin = d.globalMin;
-        globalMax = d.globalMax;
-        dataSlope = d.slope || 1;
-        dataInter = d.inter || 0;
-
-        sliceIdx.axial = d.sliceIdx.axial;
-        sliceIdx.coronal = d.sliceIdx.coronal;
-        sliceIdx.sagittal = d.sliceIdx.sagittal;
-
-        initialWindowWidth = windowWidth;
-        initialWindowLevel = windowLevel;
-
-        const h = d.header;
-        paintSlice('axial', toPreviewSlice(d.slices?.axial), h.nx, h.ny, h.nx * h.dx, h.ny * h.dy);
-        paintSlice('coronal', toPreviewSlice(d.slices?.coronal), h.nx, h.nz, h.nx * h.dx, h.nz * h.dz);
-        paintSlice('sagittal', toPreviewSlice(d.slices?.sagittal), h.ny, h.nz, h.ny * h.dy, h.nz * h.dz);
-
-        updateFileInfo();
-        updateSliderValues();
-
-        const loading = document.getElementById('loading');
-        if (loading) loading.style.display = 'none';
-        setupInteraction();
-      }
-      return;
-    }
-    if (d.type === 'volume') {
-      if (volumeReceived) return;
-      volumeReceived = true;
-      volumeData = d.voxelData!;
-      fullVolumeLoaded = true;
-      // Full-resolution volume arrived — clear the low-res preview state.
-      // `header` may already be set from `previewVolume`; only override if
-      // the full-volume header differs (it carries the true dimensions).
-      const prevHeaderWasLowRes = isLowResPreview;
-      if (prevHeaderWasLowRes) {
-        // Preserve the user's current slice indices by scaling them back
-        // into full-resolution voxel space.
-        const prevH = header;
-        const newH = d.header;
-        if (prevH && lowResFactor > 1) {
-          sliceIdx.axial = Math.min(newH.nz - 1, Math.round(sliceIdx.axial * lowResFactor));
-          sliceIdx.coronal = Math.min(newH.ny - 1, Math.round(sliceIdx.coronal * lowResFactor));
-          sliceIdx.sagittal = Math.min(newH.nx - 1, Math.round(sliceIdx.sagittal * lowResFactor));
-        }
-      }
-      // Promote the global header/min/max/slope/inter to full-resolution
-      // values. After a previewVolume, the globals still hold the low-res
-      // header (smaller nx/ny/nz, scaled spacings) and must be replaced
-      // before renderAllViews() reads them.
-      header = d.header;
-      computeViewFlips();
-      globalMin = d.globalMin;
-      globalMax = d.globalMax;
-      dataSlope = d.slope || 1;
-      dataInter = d.inter || 0;
-      hideLowResBadge();
-      const primary = images[0];
-      if (primary) {
-        primary.header = d.header;
-        primary.data = d.voxelData!;
-        primary.min = d.globalMin;
-        primary.max = d.globalMax;
-        primary.slope = d.slope || 1;
-        primary.inter = d.inter || 0;
-        primary.state = 'ready';
-        primary.lastAccess = Date.now();
-      } else {
-        images.push({
-          header: d.header,
-          data: d.voxelData!,
-          min: d.globalMin,
-          max: d.globalMax,
-          name: fileName,
-          url: fileUrl,
-          directUrl: directUrl,
-          slope: d.slope || 1,
-          inter: d.inter || 0,
-          colormap: colormap,
-          preview:
-            currentSlices.axial && currentSlices.coronal && currentSlices.sagittal
-              ? {
-                  axial: new Float32Array(currentSlices.axial.data),
-                  coronal: new Float32Array(currentSlices.coronal.data),
-                  sagittal: new Float32Array(currentSlices.sagittal.data),
-                }
-              : undefined,
-          state: 'ready',
-          lastAccess: Date.now(),
-        });
-        activeImageIdx = 0;
-      }
-      publishPerfMonitor();
-
-      updateImagePicker();
-      updateProgress(1.0);
-      loading.style.display = 'none';
-      renderAllViews();
-      setupInteraction();
-      return;
-    }
-  };
-
-  if (slicePool)
-    slicePool.sendToFirst({
-      id: 0,
-      type: 'loadVolume',
-      url: fileUrl,
-      isGzip,
-      directUrl: directUrl || '',
-      estimatedBps: bandwidthEstimator?.estimatedBps ?? 0,
-      estimatedRttMs: bandwidthEstimator?.estimatedRttMs ?? 0,
-    });
-}
-
 function updateProgress(value: number, text?: string, detail?: string) {
   progress.style.width = `${Math.min(100, value * 100)}%`;
   if (text !== undefined) loadingText.textContent = text;
   if (detail !== undefined) loadingDetail.textContent = detail;
 }
 
-async function switchToImage(idx: number) {
+function clearPreviousView() {
+  for (const k of Object.keys(lodData)) delete lodData[Number(k)];
+  currentLOD.axial = currentLOD.sagittal = currentLOD.coronal = 2;
+  if (lodUpgradeTimer !== null) window.clearTimeout(lodUpgradeTimer);
+  lodUpgradeTimer = null;
+  for (const axis of ['axial', 'sagittal', 'coronal', 'mip'] as const) {
+    const canvas = canvases[axis];
+    canvas?.getContext('2d')?.clearRect(0, 0, canvas.width, canvas.height);
+  }
+  const coord = document.getElementById('coord-info');
+  if (coord) coord.textContent = '';
+  drawMeasurements([], highContrastPreferred);
+  measureClickPending = measureDragStart = null;
+}
+function exitCompareMode() {
+  if (!compareMode) return;
+  compareMode = false;
+  compareLayout = 'overlay';
+  const button = document.getElementById('btn-compare');
+  if (button) {
+    button.classList.remove('active');
+    button.textContent = '⊞ Compare';
+  }
+  const controls = document.getElementById('overlay-controls');
+  if (controls) controls.style.display = 'none';
+}
+
+function rememberTime() {
+  if (images[activeImageIdx]) images[activeImageIdx].time = timeIdx;
+}
+function routeFromMessage(m: {
+  entryId?: string;
+  hostOnly?: boolean;
+  validationToken?: string;
+  isGzip?: boolean;
+  fileSize?: number;
+  sourceIdentity?: string;
+  url?: string;
+  loadId?: string;
+}) {
+  return {
+    entryId: m.entryId || '',
+    hostOnly: !!m.hostOnly,
+    token: m.validationToken || '',
+    gzip: !!m.isGzip,
+    fileSize: m.fileSize || 0,
+    identity: (m.sourceIdentity || m.url || '') + '|' + (m.validationToken || m.loadId),
+  };
+}
+async function switchToImage(idx: number, saveTime = true) {
   if (idx < 0 || idx >= images.length) return;
 
   const prevHeader = header;
   const prevSliceIdx = { ...sliceIdx };
 
+  if (saveTime) rememberTime();
+  exitCompareMode();
+  clearPreviousView();
+  resetHostSliceState();
   activeImageIdx = idx;
   const img = images[idx];
-  applyImageState(img);
+  currentLoadId = img.loadId || '';
+  timeIdx = img.time || 0;
+  fileUrl = img.url;
+  directUrl = img.directUrl;
+  const route = img.route;
+  hostSliceEntryId = route?.entryId || '';
+  hostSliceMode = !!hostSliceEntryId && !img.data;
+  deferFullVolume = hostSliceMode;
+  currentFileSize = route?.fileSize || 0;
+  isGzip = route?.gzip ?? /\.gz$/i.test(img.name);
+  remotePreviewToken = route?.token || '';
+  remoteOrthoSeq = 0;
+  currentSlices.axial = currentSlices.coronal = currentSlices.sagittal = null;
+  broadcastToSliceWorkers({
+    type: 'setFileHash',
+    fileName: img.name,
+    fileSize: currentFileSize,
+    identity: route?.identity || img.url + '|' + img.sourceVersion,
+  });
+  if (!img.header) {
+    volumeData = null;
+    header = null;
+    fullVolumeLoaded = false;
+    volumeRaycaster?.clearVolume();
+    loading.style.display = 'flex';
+    if (img.state === 'error') {
+      updateProgress(0, 'Error loading ' + img.name + '. Reopen to retry.');
+      return;
+    }
+    updateProgress(0, 'Loading ' + img.name + '...');
+    if (route?.hostOnly || img.state === 'loading') return;
+  }
+  applyImageState(img, true);
+  loading.style.display = 'none';
+  hideLowResBadge();
+  if (!img.data) showSliceModeBadge();
 
   if (header) {
     if (prevHeader && images.length > 1) {
@@ -6399,7 +6156,14 @@ async function switchToImage(idx: number) {
   viewState.sagittal = { zoom: 1, panX: 0, panY: 0 };
   viewState.mip = { rot: MIP_IDENTITY.slice() };
   if (!img.data) {
-    primeSliceFramesFromPreview(img);
+    if (
+      img.previewIndex &&
+      timeIdx === 0 &&
+      img.previewIndex.axial === sliceIdx.axial &&
+      img.previewIndex.coronal === sliceIdx.coronal &&
+      img.previewIndex.sagittal === sliceIdx.sagittal
+    )
+      primeSliceFramesFromPreview(img);
     void refreshSlices(['axial', 'coronal', 'sagittal'], true).catch(() => {});
   }
 
@@ -6500,9 +6264,20 @@ function updateImagePicker() {
       remove.addEventListener('click', (e) => {
         e.stopPropagation();
         if (images.length > 1) {
+          const removed = images[idx];
+          if (removed.loadId) {
+            transfers.get(removed.loadId)?.abort(makeAbortError());
+            transfers.delete(removed.loadId);
+            finishHostLoad(removed.loadId, makeAbortError());
+          }
+          if (removed.loadId) vscode.postMessage({ type: 'releaseImage', loadId: removed.loadId });
+          rememberTime();
           images.splice(idx, 1);
+          if (idx < activeImageIdx) activeImageIdx--;
+          compareRenderer.clearCaches();
+          exitCompareMode();
           if (activeImageIdx >= images.length) activeImageIdx = images.length - 1;
-          void switchToImage(activeImageIdx);
+          void switchToImage(activeImageIdx, false);
         }
       });
       item.appendChild(remove);
@@ -6559,7 +6334,7 @@ function renderThumbnail(canvas: HTMLCanvasElement, img: VolumeImage) {
 
   for (let i = 0; i < w * h; i++) {
     const norm = (slice[i] - img.min) / dataRange;
-    const t = Math.max(0, Math.min(1, (norm - lo) / range));
+    const t = Math.round(Math.max(0, Math.min(1, (norm - lo) / range)) * 255) / 255;
     const [r, g, b] = cmapFn(t);
     const idx = i * 4;
     pixels[idx] = r;
@@ -6591,34 +6366,28 @@ function primeSliceFramesFromPreview(img: VolumeImage): void {
 }
 
 async function loadNewImage(url: string, name: string, _gz: boolean, _remote?: boolean, newDirectUrl?: string) {
-  // If we already have a displayed image, keep it visible while the new one
-  // loads in the background.  Only clear the display when there's nothing to
-  // show (first load or previous image failed).
-  const hasVisibleImage = volumeData && images.length > 0 && images[0]?.data;
-
-  if (!hasVisibleImage) {
-    broadcastToSliceWorkers({ type: 'cancelVolumeLoad', id: 0 });
-  }
-
+  rememberTime();
+  volumeRaycaster?.clearVolume();
+  for (const axis of ['axial', 'coronal', 'sagittal'] as Axis[]) glRenderers[axis]?.clearVolume3D();
+  hideLowResBadge();
+  exitCompareMode();
+  clearPreviousView();
+  sliceRenderCache.clear();
+  directUrl = newDirectUrl || '';
   fileUrl = url;
-  if (newDirectUrl) directUrl = newDirectUrl;
-  const targetUrl = directUrl || fileUrl;
-  injectPreconnectHint(targetUrl);
-  void warmupConnection(targetUrl);
   fileName = name;
   isGzip = !!_gz;
   isRemoteSource = !!_remote;
+  timeIdx = 0;
+  volumeData = null;
+  header = null;
   fullVolumeLoaded = false;
-
-  if (!hasVisibleImage) {
-    volumeData = null;
-    currentSlices.axial = null;
-    currentSlices.coronal = null;
-    currentSlices.sagittal = null;
-  }
-
-  pendingAddImageIdx = images.length;
+  currentSlices.axial = currentSlices.coronal = currentSlices.sagittal = null;
+  loading.style.display = 'flex';
+  updateProgress(0, 'Loading ' + name + '...');
+  activeImageIdx = images.length;
   images.push({
+    loadId: currentLoadId,
     header: null,
     data: null,
     min: 0,
@@ -6659,6 +6428,9 @@ const interactionHost: InteractionHost = {
   },
   get currentSlices() {
     return currentSlices;
+  },
+  get fullVolumeLoaded() {
+    return fullVolumeLoaded;
   },
   get volumeData() {
     return volumeData;
@@ -6769,13 +6541,24 @@ const interactionHost: InteractionHost = {
     return activeImageIdx;
   },
   set activeImageIdx(v) {
-    activeImageIdx = v;
+    if (images[v]) activateReference(images[v]);
   },
   get timeIdx() {
     return timeIdx;
   },
   set timeIdx(v) {
+    if (v === timeIdx) return;
     timeIdx = v;
+    measureClickPending = measureDragStart = null;
+    if (header && volumeData && renderMode === 'volume' && volumeRaycaster && volumeHasTimepoint(v)) {
+      const { nx, ny, nz } = header,
+        n = nx * ny * nz;
+      volumeRaycaster.uploadVolume(volumeData.subarray(v * n, (v + 1) * n), nx, ny, nz, dataSlope, dataInter, [
+        header.dx,
+        header.dy,
+        header.dz,
+      ]);
+    }
   },
   get headerPanelVisible() {
     return headerPanelVisible;
@@ -6837,7 +6620,7 @@ const interactionHost: InteractionHost = {
   renderColormapPreview,
   autoContrast,
   resetViews,
-  ensureImageData,
+  ensureImageData: (index, priority) => ensureImageData(index, priority, 'user'),
   cmpImg,
   updateImagePicker,
   updateFileInfo,
@@ -6861,7 +6644,7 @@ const interactionHost: InteractionHost = {
   scheduleMIPRender,
   setupVolumeInteraction,
   handleKeyboardAction,
-  drawMeasurements,
+  drawMeasurements: paintMeasurements,
   computeFlipsForHeader,
   voxelToWorld,
   worldToVoxel,

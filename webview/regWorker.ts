@@ -16,6 +16,7 @@
 
 import { gunzipSync } from 'fflate';
 import { parseNiiHeader, type NiiHeader } from './nii-parser';
+import { columnLengths, registrationAffine, validAffine } from '../src/nifti/affine';
 
 interface MovingVolumeMsg {
   data: ArrayBuffer; // raw voxel bytes, NIfTI order (x fastest)
@@ -68,9 +69,10 @@ function translation(x: number, y: number, z: number): RowMajor {
   m[5] = 1;
   m[10] = 1;
   m[15] = 1;
-  m[12] = x;
-  m[13] = y;
-  m[14] = z;
+  // Row-major matrix multiplying a column vector, as in applyAffine.
+  m[3] = x;
+  m[7] = y;
+  m[11] = z;
   return m;
 }
 
@@ -125,7 +127,8 @@ function invertAffine(m: RowMajor): RowMajor {
     a21 = m[9],
     a22 = m[10];
   const det = a00 * (a11 * a22 - a12 * a21) - a01 * (a10 * a22 - a12 * a20) + a02 * (a10 * a21 - a11 * a20);
-  if (!isFinite(det) || Math.abs(det) < 1e-12) return inv;
+  const scale = Math.hypot(a00, a10, a20) * Math.hypot(a01, a11, a21) * Math.hypot(a02, a12, a22);
+  if (!Number.isFinite(det) || Math.abs(det) <= 1e-10 * scale) throw new Error('Registration transform is singular');
   const idet = 1 / det;
   inv[0] = (a11 * a22 - a12 * a21) * idet;
   inv[1] = (a02 * a21 - a01 * a22) * idet;
@@ -183,7 +186,7 @@ function decodeVoxels(
 ): Float32Array {
   const out = new Float32Array(n);
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const base = bytes.byteOffset + offset;
+  const base = offset;
   for (let i = 0; i < n; i++) {
     let v = 0;
     switch (datatype) {
@@ -212,8 +215,7 @@ function decodeVoxels(
         v = view.getUint32(base + i * 4, le);
         break;
       default:
-        v = view.getFloat32(base + i * 4, le);
-        break;
+        throw new Error('Unsupported registration datatype: ' + datatype);
     }
     out[i] = v * slope + inter;
   }
@@ -395,10 +397,15 @@ function forwardMatrix(p: Float64Array, O_m: [number, number, number], O_t: [num
 
 /** Trilinear sample; NaN when fully outside. */
 function trilinear(data: Float32Array, nx: number, ny: number, nz: number, x: number, y: number, z: number): number {
+  // Voxel centres have half a voxel of support at both FOV edges. This
+  // also avoids dropping the first plane after an origin round-trip.
+  if (x < -0.5 || x > nx - 0.5 || y < -0.5 || y > ny - 0.5 || z < -0.5 || z > nz - 0.5) return NaN;
+  x = Math.max(0, Math.min(nx - 1, x));
+  y = Math.max(0, Math.min(ny - 1, y));
+  z = Math.max(0, Math.min(nz - 1, z));
   const ix = Math.floor(x),
     iy = Math.floor(y),
     iz = Math.floor(z);
-  if (ix < 0 || ix > nx - 1 || iy < 0 || iy > ny - 1 || iz < 0 || iz > nz - 1) return NaN;
   const fx = x - ix,
     fy = y - iy,
     fz = z - iz;
@@ -517,7 +524,7 @@ function evaluateAtLevel(
     }
   }
 
-  const agg: PairAgg = { r: -1, mi: 1, overlap: cnt / Math.max(1, valid), coverage: 0 };
+  const agg: PairAgg = { r: 0, mi: 0, overlap: cnt / Math.max(1, valid), coverage: 0 };
   // Fraction of the template grid actually covered by the moving FOV. A
   // shrunken moving volume scores high MI on a small bright patch while
   // covering almost nothing — penalize low coverage to reject that family.
@@ -526,7 +533,8 @@ function evaluateAtLevel(
 
   const num = cnt * snm - sn * sm;
   const den2 = (cnt * snn - sn * sn) * (cnt * smm - sm * sm);
-  agg.r = den2 > 1e-12 ? num / Math.sqrt(den2) : 0;
+  if (!(den2 > 1e-12)) return { cost: 5, agg };
+  agg.r = num / Math.sqrt(den2);
 
   let miSum = 0,
     total = 0;
@@ -554,9 +562,10 @@ function evaluateAtLevel(
   agg.mi = miSum;
 
   const sim = ctx.costMode === 'ncc' ? agg.r : miSum;
-  // 0.35 * (1 - coverage): near-zero for a healthy pose (~90% cover) but
-  // large enough to outweigh the MI gain of a shrunken degenerate pose.
-  const cost = -(sim + 1e-9) + 0.35 * (1 - agg.coverage);
+  // Small translations naturally move some edge voxels out of frame.
+  // Penalizing these would favour enlarging the anatomy merely to fill
+  // the FOV. Reserve the penalty for substantial loss of coverage.
+  const cost = -(sim + 1e-9) + 0.35 * Math.max(0, 0.75 - agg.coverage);
   return { cost, agg };
 }
 
@@ -632,7 +641,19 @@ function makeLcg(seed: number): () => number {
 
 // ── Main pipeline ─────────────────────────────────────────────────────────
 
-async function runRegistration(msg: InitRegMsg): Promise<void> {
+function checkContrast(data: Float32Array, name: string): [number, number] {
+  let min = Infinity,
+    max = -Infinity;
+  for (const value of data) {
+    if (!Number.isFinite(value)) throw new Error(name + ' contains non-finite intensities');
+    if (value < min) min = value;
+    if (value > max) max = value;
+  }
+  if (!(max > min)) throw new Error(name + ' has no intensity contrast');
+  return [min, max];
+}
+
+function runRegistration(msg: InitRegMsg): void {
   const tAll = performance.now();
   const mv = msg.moving;
   const postProgress = (pct: number, phase: string) => self.postMessage({ type: 'regProgress', pct, phase });
@@ -652,6 +673,7 @@ async function runRegistration(msg: InitRegMsg): Promise<void> {
     }
     hdr = synthHeaderFromVolume(tv);
     tplDataFull = new Float32Array(tv.data);
+    if (tplDataFull.length !== tn0) throw new Error('Incomplete registration reference');
   } else {
     let tplBytes: Uint8Array = msg.template ?? new Uint8Array(0);
     if (tplBytes.length > 2 && tplBytes[0] === 0x1f && tplBytes[1] === 0x8b) {
@@ -670,6 +692,7 @@ async function runRegistration(msg: InitRegMsg): Promise<void> {
     if (tn < 64 || tn > 80_000_000) {
       throw new Error(`Template size ${hdr.nx}x${hdr.ny}x${hdr.nz} out of supported range`);
     }
+    if (hdr.voxOffset + tn * hdr.bytesPerVoxel > ab.byteLength) throw new Error('Truncated registration template');
     tplDataFull = decodeVoxels(
       new Uint8Array(ab),
       hdr.datatype,
@@ -680,22 +703,7 @@ async function runRegistration(msg: InitRegMsg): Promise<void> {
       hdr.scl_inter || 0,
     );
   }
-  const tn = hdr.nx * hdr.ny * hdr.nz;
-
-  // Actual intensity range of the template — shipped to the host so the
-  // template can be added to the image list alongside the result.
-  let tplMin = Infinity,
-    tplMax = -Infinity;
-  for (let i = 0; i < tn; i++) {
-    const v = tplDataFull[i];
-    if (v < tplMin) tplMin = v;
-    if (v > tplMax) tplMax = v;
-  }
-  if (!isFinite(tplMin)) {
-    tplMin = 0;
-    tplMax = 1;
-  }
-  if (tplMin === tplMax) tplMax = tplMin + 1;
+  const [tplMin, tplMax] = checkContrast(tplDataFull, 'Template');
 
   // 2) Moving voxels -> float ----------------------------------------------
   const mn = mv.dims[0] * mv.dims[1] * mv.dims[2];
@@ -710,6 +718,7 @@ async function runRegistration(msg: InitRegMsg): Promise<void> {
     mv.inter || 0,
   );
 
+  checkContrast(movFull, 'Moving volume');
   postProgress(0.05, 'Building pyramids');
 
   // 3) Per-level pyramids ---------------------------------------------------
@@ -723,17 +732,15 @@ async function runRegistration(msg: InitRegMsg): Promise<void> {
     { targetMm: 3.5, mm: 2.5, deg: 2.2, sc: 0.04 },
   ];
 
-  const A_tpl = srowToMat(hdr.srow_x, hdr.srow_y, hdr.srow_z);
+  // Input and output matrices share the viewer's world-mm convention.
+  const tplRows = registrationAffine(hdr);
+  const A_tpl = srowToMat(...tplRows);
+  if (!validAffine([mv.srow_x, mv.srow_y, mv.srow_z])) throw new Error('Invalid moving image transform');
   const A_mov = srowToMat(mv.srow_x, mv.srow_y, mv.srow_z);
   const invA_mov = invertAffine(A_mov);
-
   const tplDims: [number, number, number] = [hdr.nx, hdr.ny, hdr.nz];
-  const tplSpacing: [number, number, number] = [hdr.dx, hdr.dy, hdr.dz];
-  const movSpacing: [number, number, number] = [
-    pixdimFromSrowLen(mv.srow_x),
-    pixdimFromSrowLen(mv.srow_y),
-    pixdimFromSrowLen(mv.srow_z),
-  ];
+  const tplSpacing = columnLengths(tplRows);
+  const movSpacing = columnLengths([mv.srow_x, mv.srow_y, mv.srow_z]);
 
   const levels: TplLevel[] = schedule.map((sch) => {
     const tds = downsampleVolume(tplDataFull, hdr.nx, hdr.ny, hdr.nz, tplSpacing, sch.targetMm);
@@ -804,7 +811,7 @@ async function runRegistration(msg: InitRegMsg): Promise<void> {
   const extT = worldExtents(A_tpl, tplDims);
   const extM = worldExtents(A_mov, mv.dims);
   for (let i = 0; i < 3; i++) {
-    initP[6 + i] = Math.log(Math.min(1.8, Math.max(0.55, extM[i] / Math.max(1e-3, extT[i]))));
+    initP[6 + i] = Math.log(Math.min(1.8, Math.max(0.55, extT[i] / Math.max(1e-3, extM[i]))));
     // Search may deviate from the FOV-ratio init by at most 1.8x / 0.55x
     // per axis — wide enough for real anatomy, tight enough to exclude the
     // shrink-to-peak MI degeneracy.
@@ -887,6 +894,7 @@ async function runRegistration(msg: InitRegMsg): Promise<void> {
   // patternSearch keeps raw trial values; the cost it recorded corresponds to
   // the clamped scales, so apply the same clamp before reporting.
   bestParams = clampScales(ctx, bestParams);
+  if (!Number.isFinite(bestCost) || bestCost >= 5) throw new Error('Insufficient overlapping signal for registration');
   const F = forwardMatrix(bestParams, wm, wt);
   const G = invertAffine(F); // template-world -> moving-world
   const M = mulRow(invA_mov, G); // template-world -> moving voxel
@@ -901,12 +909,12 @@ async function runRegistration(msg: InitRegMsg): Promise<void> {
       nx: hdr.nx,
       ny: hdr.ny,
       nz: hdr.nz,
-      dx: hdr.dx,
-      dy: hdr.dy,
-      dz: hdr.dz,
-      srow_x: hdr.srow_x,
-      srow_y: hdr.srow_y,
-      srow_z: hdr.srow_z,
+      dx: tplSpacing[0],
+      dy: tplSpacing[1],
+      dz: tplSpacing[2],
+      srow_x: tplRows[0],
+      srow_y: tplRows[1],
+      srow_z: tplRows[2],
       orientation: hdr.orientation,
       tplName: msg.tplName,
       cost: bestCost,
@@ -943,6 +951,7 @@ async function runRegistration(msg: InitRegMsg): Promise<void> {
  */
 function synthHeaderFromVolume(tv: TemplateVolumeMsg): NiiHeader {
   const tn = tv.dims[0] * tv.dims[1] * tv.dims[2];
+  const [dx, dy, dz] = columnLengths([tv.srow_x, tv.srow_y, tv.srow_z]);
   return {
     version: 1,
     ndim: 3,
@@ -951,9 +960,9 @@ function synthHeaderFromVolume(tv: TemplateVolumeMsg): NiiHeader {
     nx: tv.dims[0],
     ny: tv.dims[1],
     nz: tv.dims[2],
-    dx: pixdimFromSrowLen(tv.srow_x),
-    dy: pixdimFromSrowLen(tv.srow_y),
-    dz: pixdimFromSrowLen(tv.srow_z),
+    dx,
+    dy,
+    dz,
     dt: 0,
     datatype: 16,
     bitpix: 32,
@@ -991,10 +1000,6 @@ function applyAffineNew(m: RowMajor, v: [number, number, number]): [number, numb
   ];
 }
 
-function pixdimFromSrowLen(row: number[]): number {
-  return Math.hypot(row[0], row[1], row[2]) || 1;
-}
-
 /**
  * Physical extent of the volume along each WORLD axis, measured through the
  * sform directions (ITK physical-bounding-box analogue). Unlike
@@ -1014,11 +1019,13 @@ function worldExtents(A: RowMajor, dims: [number, number, number]): [number, num
 self.onmessage = (ev: MessageEvent) => {
   const msg = ev.data as InitRegMsg;
   if (!msg || msg.type !== 'initReg') return;
-  runRegistration(msg).catch((err: unknown) => {
+  try {
+    runRegistration(msg);
+  } catch (err) {
     self.postMessage({
       type: 'regError',
       mode: (msg as InitRegMsg).mode,
       message: err instanceof Error ? err.message : String(err),
     });
-  });
+  }
 };

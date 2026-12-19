@@ -1,3 +1,4 @@
+import { volumeView, sampleRange } from '../../src/nifti/voxelData';
 /**
  * Download / transport engine: chunked and parallel range download, streaming
  * decompression, early preview emission, raw volume parsing and the
@@ -400,134 +401,17 @@ export class TransferEngine {
     isGzip: boolean,
     preParsedHeader?: NiiHeader,
   ): Promise<void> {
-    const header = preParsedHeader || parseNiiHeader(rawData.buffer as ArrayBuffer, isGzip);
-
-    const { nx, ny, nz, datatype, scl_slope, scl_inter, littleEndian, voxOffset } = header;
-    const n = nx * ny * nz;
-    const dataOffset = voxOffset;
-    const byteOff = rawData.byteOffset + dataOffset;
-    const le = littleEndian;
-    const slope = scl_slope || 1;
-    const inter = scl_inter || 0;
-    const elemSize =
-      datatype === 64
-        ? 8
-        : datatype === 8 || datatype === 16 || datatype === 768
-          ? 4
-          : datatype === 4 || datatype === 512
-            ? 2
-            : 1;
-    const canUseTypedArray = byteOff % elemSize === 0 && byteOff + n * elemSize <= rawData.buffer.byteLength && le;
-
-    let nativeData:
-      | Int8Array
-      | Uint8Array
-      | Int16Array
-      | Uint16Array
-      | Int32Array
-      | Uint32Array
-      | Float32Array
-      | Float64Array;
-
-    switch (datatype) {
-      case 2:
-        nativeData = canUseTypedArray ? new Uint8Array(rawData.buffer, byteOff, n) : new Uint8Array(n);
-        break;
-      case 4:
-        nativeData = canUseTypedArray ? new Int16Array(rawData.buffer, byteOff, n) : new Int16Array(n);
-        break;
-      case 8:
-        nativeData = canUseTypedArray ? new Int32Array(rawData.buffer, byteOff, n) : new Int32Array(n);
-        break;
-      case 16:
-        nativeData = canUseTypedArray ? new Float32Array(rawData.buffer, byteOff, n) : new Float32Array(n);
-        break;
-      case 64:
-        nativeData = canUseTypedArray ? new Float64Array(rawData.buffer, byteOff, n) : new Float64Array(n);
-        break;
-      case 256:
-        nativeData = canUseTypedArray ? new Int8Array(rawData.buffer, byteOff, n) : new Int8Array(n);
-        break;
-      case 512:
-        nativeData = canUseTypedArray ? new Uint16Array(rawData.buffer, byteOff, n) : new Uint16Array(n);
-        break;
-      case 768:
-        nativeData = canUseTypedArray ? new Uint32Array(rawData.buffer, byteOff, n) : new Uint32Array(n);
-        break;
-      default:
-        nativeData = new Float32Array(n);
-        break;
-    }
-
-    if (!canUseTypedArray) {
-      if (datatype === 2) {
-        // Uint8: byte-level copy (no endian concern)
-        (nativeData as Uint8Array).set(new Uint8Array(rawData.buffer, byteOff, n));
-      } else if (datatype === 256) {
-        // Int8: byte-level copy (no endian concern)
-        (nativeData as Int8Array).set(new Int8Array(rawData.buffer, byteOff, n));
-      } else {
-        const view = new DataView(rawData.buffer, byteOff, n * elemSize);
-        switch (datatype) {
-          case 4: {
-            const a = nativeData as Int16Array;
-            for (let i = 0; i < n; i++) a[i] = view.getInt16(i * 2, le);
-            break;
-          }
-          case 8: {
-            const a = nativeData as Int32Array;
-            for (let i = 0; i < n; i++) a[i] = view.getInt32(i * 4, le);
-            break;
-          }
-          case 16: {
-            const a = nativeData as Float32Array;
-            for (let i = 0; i < n; i++) a[i] = view.getFloat32(i * 4, le);
-            break;
-          }
-          case 64: {
-            const a = nativeData as Float64Array;
-            for (let i = 0; i < n; i++) a[i] = view.getFloat64(i * 8, le);
-            break;
-          }
-          case 512: {
-            const a = nativeData as Uint16Array;
-            for (let i = 0; i < n; i++) a[i] = view.getUint16(i * 2, le);
-            break;
-          }
-          case 768: {
-            const a = nativeData as Uint32Array;
-            for (let i = 0; i < n; i++) a[i] = view.getUint32(i * 4, le);
-            break;
-          }
-        }
-      }
-    }
-
-    self.postMessage({ id, type: 'progress', value: 0.7, stage: 'computing range' });
-
-    // ── Efficient min/max with direct sampling ─────────────────────────
-    // Sample up to ~100k voxels for fast min/max estimation.
-    // Direct iteration avoids creating intermediate sampled arrays.
-    let min = Infinity,
-      max = -Infinity;
-    const sampleStep = Math.max(1, Math.floor(n / 100000));
+    const header =
+      preParsedHeader ||
+      parseNiiHeader(rawData.byteOffset ? rawData.slice(0, 544).buffer : (rawData.buffer as ArrayBuffer), isGzip);
+    const { nx, ny, nz, datatype } = header;
+    const slope = header.scl_slope || 1,
+      inter = header.scl_slope ? header.scl_inter || 0 : 0;
+    const nativeData = volumeView(rawData, header);
     const needsConversion = slope !== 1 || inter !== 0;
-
-    if (!needsConversion) {
-      // Fast path: no slope/inter conversion needed
-      for (let i = 0; i < n; i += sampleStep) {
-        const v = (nativeData as ArrayLike<number>)[i];
-        if (v < min) min = v;
-        if (v > max) max = v;
-      }
-    } else {
-      for (let i = 0; i < n; i += sampleStep) {
-        const v = (nativeData as ArrayLike<number>)[i] * slope + inter;
-        if (v < min) min = v;
-        if (v > max) max = v;
-      }
-    }
-    if (min === max) max = min + 1;
+    self.postMessage({ id, type: 'progress', value: 0.7, stage: 'computing range' });
+    const { min, max } = sampleRange(nativeData, header);
+    if (signal.aborted) return;
 
     // Skip preview if already sent via early streaming decompress — avoid
     // wasting CPU computing 3 slices that will be discarded.

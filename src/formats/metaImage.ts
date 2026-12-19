@@ -1,16 +1,6 @@
 import * as path from 'path';
-import * as zlib from 'zlib';
-import {
-  DATATYPE_BYTES,
-  ensureLittleEndian,
-  fileStamp,
-  makeNiftiHeader,
-  readFileBytes,
-  readTextHeader,
-  tempFilesFor,
-  toU8,
-  writeTempVolume,
-} from './header';
+import { makeNiftiHeader, readTextHeader } from './header';
+import { readScalarVolume } from './scalar';
 import type { ParseOptions, ParsedVolume, VolumeFormat } from './types';
 
 /** ITK MetaImage (`.mha` attached, `.mhd` detached). */
@@ -26,87 +16,69 @@ export const metaImageFormat: VolumeFormat = {
     if (dims.length < 2 || dims.length > 4 || dims.some((v) => !Number.isSafeInteger(v) || v <= 0)) {
       throw new Error('invalid MetaImage DimSize');
     }
-    const channels = parseInt(fields.get('elementnumberofchannels') || '1', 10) || 1;
-    const nx = dims[0];
-    const ny = dims[1];
-    const nz = dims[2] || 1;
-    const nt = dims[3] || channels;
-    if (nt > 1 && dims.length < 4 && channels !== nt) throw new Error('unsupported MetaImage channel layout');
-
+    if (Number(fields.get('ndims') ?? dims.length) !== dims.length) throw new Error('invalid MetaImage NDims');
+    if (Number(fields.get('elementnumberofchannels') ?? 1) !== 1) {
+      throw new Error('Multi-channel MetaImage is not supported. Export each component as a scalar volume.');
+    }
+    const [nx, ny, nz = 1, nt = 1] = dims;
     const datatype = metaDatatype(fields.get('elementtype') || '');
-    const bytesPerVoxel = DATATYPE_BYTES[datatype];
-    const voxelCount = nx * ny * nz * nt;
-    const expectedBytes = voxelCount * bytesPerVoxel;
 
     const spacingText = (fields.get('elementspacing') || '').trim().split(/\s+/).map(Number);
     const dx = spacingText[0] > 0 ? spacingText[0] : 1;
     const dy = spacingText[1] > 0 ? spacingText[1] : 1;
     const dz = spacingText[2] > 0 ? spacingText[2] : 1;
 
-    const elementFile = (fields.get('elementdatafile') || 'LOCAL').trim();
+    const elementFile = (fields.get('elementdatafile') || '').trim().replace(/^"|"$/g, '');
+    if (!elementFile || /^list(?:\s|$)/i.test(elementFile) || /%[0-9]*d\S*\s+[-\d]/.test(elementFile)) {
+      throw new Error('MetaImage requires a single data file');
+    }
     const detached = elementFile.toUpperCase() !== 'LOCAL';
     const dataPath = detached ? path.resolve(path.dirname(filePath), elementFile) : filePath;
     const baseOffset = detached ? 0 : dataStart;
     const compressed = (fields.get('compresseddata') || '').toLowerCase() === 'true';
-    const msb = (fields.get('elementbyteordermsb') || '').toLowerCase() === 'true';
-    const needsSwap = msb && bytesPerVoxel > 1;
+    const msb = fields.get('elementbyteordermsb') ?? fields.get('binarydatabyteordermsb');
+    const ascii = fields.get('binarydata')?.toLowerCase() === 'false';
+    if (ascii && compressed) throw new Error('compressed ASCII MetaImage is not supported');
+    const encoding = ascii ? 'ascii' : compressed ? 'zlib' : 'raw';
+    const skip = Number(fields.get('headersize') ?? 0);
+    if (skip < -1) throw new Error('invalid MetaImage HeaderSize');
 
-    // ITK MetaImage is LPS; TransformMatrix is row-major and maps
-    // index * spacing to physical coordinates. Convert the rows to RAS.
-    const matrix = (fields.get('transformmatrix') || '').trim().split(/\s+/).map(Number);
-    const offset = (fields.get('offset') || '').trim().split(/\s+/).map(Number);
-    let sform: number[][] | undefined;
-    if (matrix.length === 9 && matrix.every(Number.isFinite)) {
-      const signs = [-1, -1, 1];
-      const origin = [0, 1, 2].map((i) => (Number.isFinite(offset[i]) ? offset[i] : 0));
-      sform = [0, 1, 2].map((row) => [
-        signs[row] * matrix[row * 3] * dx || 0,
-        signs[row] * matrix[row * 3 + 1] * dy || 0,
-        signs[row] * matrix[row * 3 + 2] * dz || 0,
-        signs[row] * origin[row] || 0,
-      ]);
+    // ITK serializes TransformMatrix by column (one vector per voxel axis).
+    // Scale each column by its spacing and convert the LPS rows to RAS.
+    const n = dims.length;
+    const matrix = fields.get('transformmatrix')?.split(/\s+/).map(Number);
+    const offset = (fields.get('offset') ?? fields.get('position') ?? fields.get('origin'))?.split(/\s+/).map(Number);
+    if (matrix && (matrix.length !== n * n || !matrix.every(Number.isFinite)))
+      throw new Error('invalid MetaImage TransformMatrix');
+    if (offset && (offset.length !== n || !offset.every(Number.isFinite))) throw new Error('invalid MetaImage Offset');
+    if (matrix && n === 4 && [3, 7, 11, 12, 13, 14].some((i) => matrix[i] !== 0)) {
+      throw new Error('MetaImage cannot mix space and time axes');
     }
-
-    const headerFor = (voxOffset: number) =>
-      makeNiftiHeader({
-        nx,
-        ny,
-        nz,
-        nt,
-        dx,
-        dy,
-        dz,
-        datatype,
-        voxOffset,
-        sform,
-        descrip: `MetaImage ${fields.get('elementtype') || ''} (${dims.join('×')})`,
+    const spacing = [dx, dy, dz];
+    const sform = [-1, -1, 1].map((sign, row) => {
+      const axes = spacing.map((step, col) => {
+        const dir = matrix && row < n && col < n ? matrix[col * n + row] : Number(row === col);
+        return sign * dir * step || 0;
       });
+      return [...axes, sign * (offset?.[row] ?? 0) || 0];
+    });
 
-    if (!compressed && !needsSwap) {
-      if (opts.memory) {
-        // Keep the whole file and the absolute voxOffset (zero-copy).
-        const source = toU8(await readFileBytes(dataPath));
-        if (source.length < baseOffset + expectedBytes) throw new Error('truncated MetaImage voxel data');
-        return { header: headerFor(baseOffset), rawData: source };
-      }
-      return { header: headerFor(baseOffset), dataPath };
-    }
-
-    const source = await readFileBytes(dataPath);
-    let payload = source.subarray(baseOffset);
-    if (compressed) {
-      const out = zlib.inflateSync(payload);
-      payload = new Uint8Array(out.buffer, out.byteOffset, out.byteLength);
-    }
-    if (payload.length < expectedBytes) throw new Error('truncated MetaImage voxel data');
-    const little = needsSwap
-      ? ensureLittleEndian(payload.subarray(0, expectedBytes), bytesPerVoxel)
-      : payload.subarray(0, expectedBytes);
-    const header = headerFor(0);
-    if (opts.memory) return { header, rawData: little };
-    const stamp = await fileStamp([filePath, dataPath]);
-    const tempPath = await writeTempVolume(little, stamp ? `mha:${stamp}` : undefined);
-    return { header, dataPath: tempPath, tempFiles: tempFilesFor(tempPath) };
+    const header = makeNiftiHeader({
+      nx,
+      ny,
+      nz,
+      nt,
+      dx,
+      dy,
+      dz,
+      dt: spacingText[3],
+      datatype,
+      voxOffset: baseOffset,
+      sform,
+      descrip: `MetaImage ${fields.get('elementtype') || ''} (${dims.join('×')})`,
+    });
+    const swap = msb?.toLowerCase() === 'true' && header.bytesPerVoxel > 1;
+    return readScalarVolume({ filePath, dataPath, detached, memory: opts.memory, header, encoding, swap, skip });
   },
 };
 
@@ -138,10 +110,11 @@ function metaDatatype(type: string): number {
       return 8;
     case 'MET_ULONG':
     case 'MET_ULONG_LONG':
-      return 768;
     case 'MET_LONG':
     case 'MET_LONG_LONG':
-      return 8;
+      throw new Error(
+        'MetaImage long integers are not supported. Export as an explicit 32-bit or floating-point type.',
+      );
     case 'MET_FLOAT':
       return 16;
     case 'MET_DOUBLE':

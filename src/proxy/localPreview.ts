@@ -1,3 +1,4 @@
+import { localFilePath } from './types';
 /**
  * Preview routes for the localhost proxy.
  *
@@ -47,7 +48,7 @@ export async function handlePreview(
       return;
     }
 
-    const fsPath = entry.uri.fsPath;
+    const fsPath = localFilePath(entry.uri);
     const isGzip = fsPath ? fsPath.endsWith('.gz') : entry.uri.toString().endsWith('.gz');
     const isLocal = !!fsPath;
 
@@ -147,7 +148,7 @@ async function handlePreviewLocalGz(
   req: http.IncomingMessage,
   host: LocalPreviewHost,
 ): Promise<void> {
-  const fsPath = entry.uri.fsPath!;
+  const fsPath = localFilePath(entry.uri);
   const session = host.ensureGzipScan(entry);
   const preview = session ? await session.z0.catch(() => null) : null;
   if (!preview) {
@@ -301,7 +302,7 @@ export async function handlePreviewBinary(
       return;
     }
 
-    const fsPath = entry.uri.fsPath;
+    const fsPath = localFilePath(entry.uri);
     if (fsPath && fsPath.endsWith('.gz')) {
       await handlePreviewLocalGz(entry, res, req, host);
       return;

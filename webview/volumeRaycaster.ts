@@ -51,6 +51,8 @@ export class VolumeRaycaster {
   private transferFunction: TransferFunctionPoint[];
   private volumeReady = false;
   private volumeSize = { nx: 0, ny: 0, nz: 0 };
+  private boxSize: [number, number, number] = [1, 1, 1];
+  private floatLinear = false;
 
   private vertexShaderSource = `#version 300 es
 precision highp float;
@@ -82,6 +84,7 @@ out vec4 fragColor;
 uniform sampler3D u_volume;
 uniform sampler2D u_transferFunc;
 uniform vec3 u_volumeSize;
+uniform vec3 u_boxSize;
 uniform float u_stepSize;
 uniform int u_maxSteps;
 uniform float u_windowLevel;
@@ -95,8 +98,9 @@ uniform float u_specular;
 uniform float u_shininess;
 
 vec2 intersectBox(vec3 orig, vec3 dir) {
-  vec3 boxMin = vec3(0.0);
-  vec3 boxMax = vec3(1.0);
+  // Rotate about the physical centre, not the lower corner of a unit cube.
+  vec3 boxMin = -0.5 * u_boxSize;
+  vec3 boxMax =  0.5 * u_boxSize;
   vec3 invDir = 1.0 / dir;
   vec3 tMin = (boxMin - orig) * invDir;
   vec3 tMax = (boxMax - orig) * invDir;
@@ -117,7 +121,8 @@ vec3 computeGradient(vec3 pos) {
   float y1 = texture(u_volume, pos + vec3(0.0, dy, 0.0)).r;
   float z0 = texture(u_volume, pos - vec3(0.0, 0.0, dz)).r;
   float z1 = texture(u_volume, pos + vec3(0.0, 0.0, dz)).r;
-  return normalize(vec3(x1 - x0, y1 - y0, z1 - z0));
+  vec3 gradient = vec3(x1 - x0, y1 - y0, z1 - z0) * u_volumeSize / u_boxSize;
+  return length(gradient) > 0.0 ? normalize(gradient) : vec3(0.0);
 }
 
 void main() {
@@ -126,7 +131,10 @@ void main() {
   if (tHit.x > tHit.y) { fragColor = vec4(0.0); return; }
   tHit.x = max(tHit.x, 0.0);
 
-  vec3 pos = v_rayOrigin + tHit.x * rayDir;
+  vec3 pos = (v_rayOrigin + tHit.x * rayDir) / u_boxSize + vec3(0.5);
+  // Roundoff at the entry face can otherwise skip the whole ray.
+  pos = clamp(pos, 0.0, 1.0);
+  vec3 stepVec = rayDir * u_stepSize / u_boxSize;
   vec4 accum = vec4(0.0);
 
   for (int i = 0; i < 512; i++) {
@@ -139,9 +147,9 @@ void main() {
     // windowLevel/windowWidth arrive in normalized [0,1] space — normalize
     // before windowing (same convention as the 2D/3D slice shaders and the
     // CPU painter).
-    float norm = (rawVal - u_dataMin) / max(u_dataRange, 1e-6);
+    float norm = (rawVal - u_dataMin) / u_dataRange;
     float lo = u_windowLevel - u_windowWidth * 0.5;
-    float t = clamp((norm - lo) / max(u_windowWidth, 0.001), 0.0, 1.0);
+    float t = clamp((norm - lo) / u_windowWidth, 0.0, 1.0);
 
     vec4 tfColor = texture(u_transferFunc, vec2(t, 0.5));
 
@@ -158,10 +166,12 @@ void main() {
       accum.a += (1.0 - accum.a) * tfColor.a;
     }
 
-    pos += rayDir * u_stepSize;
+    pos += stepVec;
   }
 
-  fragColor = vec4(accum.rgb, accum.a);
+  // The private canvas uses straight alpha. The ray accumulation already
+  // contains the opacity factor, so do not apply it twice at blit time.
+  fragColor = accum.a > 0.0 ? vec4(accum.rgb / accum.a, accum.a) : vec4(0.0);
 }`;
 
   constructor(config?: Partial<RayMarchingConfig>, tf?: TransferFunctionPoint[]) {
@@ -186,6 +196,7 @@ void main() {
     }
 
     const gl = this.gl;
+    this.floatLinear = !!gl.getExtension('OES_texture_float_linear');
     const vs = this.compileShader(gl.VERTEX_SHADER, this.vertexShaderSource);
     const fs = this.compileShader(gl.FRAGMENT_SHADER, this.fragmentShaderSource);
     if (!vs || !fs) return false;
@@ -227,33 +238,52 @@ void main() {
     return shader;
   }
 
+  /** Clear a prior image even when the next upload is skipped or fails. */
+  clearVolume(): void {
+    this.volumeReady = false;
+    if (this.volumeTexture) this.gl?.deleteTexture(this.volumeTexture);
+    this.volumeTexture = null;
+  }
+
   uploadVolume(
-    data: Float32Array | Int16Array | Uint16Array | Int8Array | Uint8Array | Int32Array | Uint32Array,
+    data: Float64Array | Float32Array | Int16Array | Uint16Array | Int8Array | Uint8Array | Int32Array | Uint32Array,
     nx: number,
     ny: number,
     nz: number,
     slope: number = 1,
     inter: number = 0,
+    spacing: readonly number[] = [1, 1, 1],
   ): boolean {
+    this.clearVolume();
     const gl = this.gl;
-    if (!gl) return false;
-
-    if (this.volumeTexture) gl.deleteTexture(this.volumeTexture);
-    this.volumeTexture = gl.createTexture()!;
+    if (!gl || !this.program) return false;
+    const limit = gl.getParameter(gl.MAX_3D_TEXTURE_SIZE);
+    if (
+      data.length !== nx * ny * nz ||
+      data.length * Float32Array.BYTES_PER_ELEMENT > 1024 ** 3 ||
+      ![nx, ny, nz].every((v) => Number.isInteger(v) && v > 0 && v <= limit)
+    )
+      return false;
+    const extent = [nx, ny, nz].map((n, i) => n * spacing[i]);
+    if (!extent.every((v) => Number.isFinite(v) && v > 0)) return false;
+    const longest = Math.max(...extent);
+    this.boxSize = [extent[0] / longest, extent[1] / longest, extent[2] / longest];
+    if (!Number.isFinite(slope) || slope === 0) {
+      slope = 1;
+      inter = 0;
+    }
+    this.volumeTexture = gl.createTexture();
+    if (!this.volumeTexture) return false;
     gl.bindTexture(gl.TEXTURE_3D, this.volumeTexture);
-    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    const filter = this.floatLinear ? gl.LINEAR : gl.NEAREST;
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, filter);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, filter);
     gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
 
-    // Ray-marching needs LINEAR filtering, which integer internal formats
-    // cannot provide — so the volume must land in an R32F texture. WebGL2's
-    // format/type table only accepts FLOAT client data for R32F (the former
-    // SHORT+R32F combination raised INVALID_OPERATION and left an incomplete
-    // texture). Convert integer volumes on the CPU once, applying slope/inter
-    // so the stored values are in display units and match the windowing
-    // uniforms passed to render().
+    // R32F only accepts FLOAT data. Apply the affine intensity conversion
+    // before rounding a high-precision source to the display texture.
     let f32: Float32Array;
     if (data instanceof Float32Array) {
       f32 = slope === 1 && inter === 0 ? data : Float32Array.from(data, (v) => v * slope + inter);
@@ -367,8 +397,7 @@ void main() {
     gl.viewport(0, 0, this.glCanvas.width, this.glCanvas.height);
     gl.clearColor(0, 0, 0, 0);
     gl.clear(gl.COLOR_BUFFER_BIT);
-    gl.enable(gl.BLEND);
-    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.disable(gl.BLEND);
 
     gl.useProgram(this.program);
 
@@ -392,10 +421,11 @@ void main() {
       this.volumeSize.ny,
       this.volumeSize.nz,
     );
+    gl.uniform3f(gl.getUniformLocation(this.program, 'u_boxSize'), ...this.boxSize);
     gl.uniform1f(gl.getUniformLocation(this.program, 'u_stepSize'), this.config.stepSize);
     gl.uniform1i(gl.getUniformLocation(this.program, 'u_maxSteps'), this.config.maxSteps);
     gl.uniform1f(gl.getUniformLocation(this.program, 'u_windowLevel'), windowLevel);
-    gl.uniform1f(gl.getUniformLocation(this.program, 'u_windowWidth'), windowWidth);
+    gl.uniform1f(gl.getUniformLocation(this.program, 'u_windowWidth'), windowWidth || 1);
     // Volume range for the shader's normalize step (W/L is normalized [0,1]).
     gl.uniform1f(gl.getUniformLocation(this.program, 'u_dataMin'), dataMin);
     gl.uniform1f(gl.getUniformLocation(this.program, 'u_dataRange'), dataRange || 1);
@@ -409,7 +439,7 @@ void main() {
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     gl.bindVertexArray(null);
 
-    gl.disable(gl.BLEND);
+    if (gl.getError() !== gl.NO_ERROR) return false;
     return this.blitToDisplay();
   }
 
@@ -590,12 +620,13 @@ void main() {
     const gl = this.gl;
     if (!gl) return;
     if (this.program) gl.deleteProgram(this.program);
-    if (this.volumeTexture) gl.deleteTexture(this.volumeTexture);
+    this.clearVolume();
     if (this.tfTexture) gl.deleteTexture(this.tfTexture);
     if (this.vao) gl.deleteVertexArray(this.vao);
     if (this.vertexBuffer) gl.deleteBuffer(this.vertexBuffer);
-    this.volumeReady = false;
+    this.program = null;
     this.glCanvas = null;
+    this.gl = null;
   }
 }
 

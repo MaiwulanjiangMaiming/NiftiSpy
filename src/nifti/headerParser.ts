@@ -6,19 +6,19 @@
  * field extraction, datatype table and orientation detection.
  */
 
+import { declaredAffine, detectOrientation } from './affine';
+export { detectOrientation } from './affine';
+
+type LR = 'L' | 'R';
+type AP = 'A' | 'P';
+type SI = 'S' | 'I';
 export type NiiOrientation =
-  | 'RAS'
-  | 'LAS'
-  | 'LPS'
-  | 'RPS'
-  | 'RSA'
-  | 'LSA'
-  | 'LIA'
-  | 'RIA'
-  | 'AIR'
-  | 'PIR'
-  | 'RIP'
-  | 'LIP'
+  | `${LR}${AP}${SI}`
+  | `${LR}${SI}${AP}`
+  | `${AP}${LR}${SI}`
+  | `${AP}${SI}${LR}`
+  | `${SI}${LR}${AP}`
+  | `${SI}${AP}${LR}`
   | 'unknown';
 
 export interface NiiHeader {
@@ -44,6 +44,7 @@ export interface NiiHeader {
   totalVoxels3D: number;
   sliceSizeXY: number;
   volumeBytes: number;
+  qfac?: 1 | -1;
   qform_code: number;
   sform_code: number;
   quatern_b: number;
@@ -110,7 +111,7 @@ export const DATATYPE_NAMES: Record<number, string> = {
 };
 
 export interface ParseNiiHeaderOptions {
-  /** Analyze pairs store voxels in a separate .img, so voxOffset is 0. */
+  /** Read a companion .img, whose data offset is relative to that file. */
   separateImg?: boolean;
   isGzip?: boolean;
   /** Throw on invalid input instead of returning null (webview path). */
@@ -122,308 +123,134 @@ function invalid(opts: ParseNiiHeaderOptions, message: string): null {
   return null;
 }
 
-function detectOrientation(srow_x: number[], srow_y: number[], srow_z: number[]): NiiOrientation {
-  // ITK-Snap style: RAI codes for cardinal directions
-  const rai_start = 'RAI';
-  const rai_end = 'LPS';
-  let rai_out = '...';
-
-  // Make the direction matrix (columns are the srow vectors)
-  const direction_matrix: number[][] = [
-    [srow_x[0], srow_y[0], srow_z[0]],
-    [srow_x[1], srow_y[1], srow_z[1]],
-    [srow_x[2], srow_y[2], srow_z[2]],
-  ];
-
-  for (let i = 0; i < 3; i++) {
-    const dir_i = [direction_matrix[0][i], direction_matrix[1][i], direction_matrix[2][i]];
-    const abs_dir_i = [Math.abs(dir_i[0]), Math.abs(dir_i[1]), Math.abs(dir_i[2])];
-    const maxabs_i = Math.max(abs_dir_i[0], abs_dir_i[1], abs_dir_i[2]);
-
-    // ITK-Snap trick: visit (i,i) first for tie-breaking
-    for (let off = 0; off < 3; off++) {
-      const j = (i + off) % 3;
-      if (Math.abs(dir_i[j]) === maxabs_i) {
-        rai_out = rai_out.substring(0, i) + (dir_i[j] > 0 ? rai_start[j] : rai_end[j]) + rai_out.substring(i + 1);
-        break;
-      }
-    }
-  }
-
-  const knownOrientations: NiiOrientation[] = [
-    'RAS',
-    'LAS',
-    'LPS',
-    'RPS',
-    'RSA',
-    'LSA',
-    'LIA',
-    'RIA',
-    'AIR',
-    'PIR',
-    'RIP',
-    'LIP',
-  ];
-  return knownOrientations.includes(rai_out as NiiOrientation) ? (rai_out as NiiOrientation) : 'unknown';
-}
-
-function readDescrip(buf: Uint8Array): string {
-  try {
-    const descripBytes = buf.subarray(148, 228);
-    let end = descripBytes.indexOf(0);
-    if (end === -1) end = 80;
-    return new TextDecoder().decode(descripBytes.slice(0, end));
-  } catch {
-    return '';
-  }
-}
-
-function datatypeBytes(datatype: number, bitpix: number): number {
-  return (DATATYPE_MAP[datatype] ?? { bytes: Math.max(1, bitpix / 8) }).bytes;
-}
-
-function parseNifti1(buf: Uint8Array, view: DataView, le: boolean, opts: ParseNiiHeaderOptions): NiiHeader {
-  const dim = new Int16Array(8);
-  for (let i = 0; i < 8; i++) dim[i] = view.getInt16(40 + i * 2, le);
-
-  const ndim = dim[0];
-  const nx = Math.max(1, dim[1]);
-  const ny = Math.max(1, dim[2]);
-  const nz = Math.max(1, dim[3]);
-  const nt = Math.max(1, ndim >= 4 ? dim[4] : 1);
-  const nu = Math.max(1, ndim >= 5 ? dim[5] : 1);
-
-  const datatype = view.getInt16(70, le);
-  const bitpix = view.getInt16(72, le);
-
-  const pixdim = new Float32Array(8);
-  for (let i = 0; i < 8; i++) pixdim[i] = view.getFloat32(76 + i * 4, le);
-
-  const rawVoxOffset = view.getFloat32(108, le);
-  const scl_slope = view.getFloat32(112, le);
-  const scl_inter = view.getFloat32(116, le);
-
-  const qform_code = view.getInt16(252, le);
-  const sform_code = view.getInt16(254, le);
-  const quatern_b = view.getFloat32(256, le);
-  const quatern_c = view.getFloat32(260, le);
-  const quatern_d = view.getFloat32(264, le);
-  const qoffset_x = view.getFloat32(268, le);
-  const qoffset_y = view.getFloat32(272, le);
-  const qoffset_z = view.getFloat32(276, le);
-
-  const srow_x = [
-    view.getFloat32(280, le),
-    view.getFloat32(284, le),
-    view.getFloat32(288, le),
-    view.getFloat32(292, le),
-  ];
-  const srow_y = [
-    view.getFloat32(296, le),
-    view.getFloat32(300, le),
-    view.getFloat32(304, le),
-    view.getFloat32(308, le),
-  ];
-  const srow_z = [
-    view.getFloat32(312, le),
-    view.getFloat32(316, le),
-    view.getFloat32(320, le),
-    view.getFloat32(324, le),
-  ];
-
-  const xyzt_units = view.getUint8(123);
-  const descrip = readDescrip(buf);
-  const bytesPerVoxel = datatypeBytes(datatype, bitpix);
-  const totalVoxels3D = nx * ny * nz;
-  const sliceSizeXY = nx * ny;
-
-  const orientation = sform_code !== 0 ? detectOrientation(srow_x, srow_y, srow_z) : 'RAS';
-
-  return {
-    version: 1,
-    ndim,
-    nx,
-    ny,
-    nz,
-    nt,
-    nu,
-    dx: Math.abs(pixdim[1]) || 1,
-    dy: Math.abs(pixdim[2]) || 1,
-    dz: Math.abs(pixdim[3]) || 1,
-    dt: Math.abs(pixdim[4]) || 0,
-    datatype,
-    bitpix,
-    voxOffset: opts.separateImg ? 0 : Math.max(352, rawVoxOffset),
-    scl_slope: scl_slope || 1,
-    scl_inter: scl_inter || 0,
-    littleEndian: le,
-    isGzip: opts.isGzip ?? false,
-    bytesPerVoxel,
-    totalVoxels3D,
-    sliceSizeXY,
-    volumeBytes: totalVoxels3D * bytesPerVoxel,
-    qform_code,
-    sform_code,
-    quatern_b,
-    quatern_c,
-    quatern_d,
-    qoffset_x,
-    qoffset_y,
-    qoffset_z,
-    srow_x,
-    srow_y,
-    srow_z,
-    descrip,
-    xyzt_units,
-    orientation,
-  };
-}
-
-function parseNifti2(view: DataView, le: boolean, opts: ParseNiiHeaderOptions): NiiHeader {
-  const readInt64 = (offset: number): number => {
-    const lo = view.getUint32(offset, le);
-    const hi = view.getInt32(offset + 4, le);
-    return hi * 0x100000000 + lo;
-  };
-
-  const ndim = view.getInt8(16);
-  const nx = readInt64(24);
-  const ny = readInt64(32);
-  const nz = readInt64(40);
-  const nt = Math.max(1, ndim >= 4 ? readInt64(48) : 1);
-  const nu = Math.max(1, ndim >= 5 ? readInt64(56) : 1);
-
-  const datatype = view.getInt16(12, le);
-  const bitpix = view.getInt16(14, le);
-
-  const dx = view.getFloat64(104, le);
-  const dy = view.getFloat64(112, le);
-  const dz = view.getFloat64(120, le);
-  const dt = view.getFloat64(128, le);
-
-  const rawVoxOffset = readInt64(168);
-  const scl_slope = view.getFloat64(176, le);
-  const scl_inter = view.getFloat64(184, le);
-
-  const qform_code = view.getInt16(196, le);
-  const sform_code = view.getInt16(198, le);
-  const quatern_b = view.getFloat32(200, le);
-  const quatern_c = view.getFloat32(204, le);
-  const quatern_d = view.getFloat32(208, le);
-  const qoffset_x = view.getFloat32(212, le);
-  const qoffset_y = view.getFloat32(216, le);
-  const qoffset_z = view.getFloat32(220, le);
-
-  const srow_x = [
-    view.getFloat64(224, le),
-    view.getFloat64(232, le),
-    view.getFloat64(240, le),
-    view.getFloat64(248, le),
-  ];
-  const srow_y = [
-    view.getFloat64(256, le),
-    view.getFloat64(264, le),
-    view.getFloat64(272, le),
-    view.getFloat64(280, le),
-  ];
-  const srow_z = [
-    view.getFloat64(288, le),
-    view.getFloat64(296, le),
-    view.getFloat64(304, le),
-    view.getFloat64(312, le),
-  ];
-
-  const xyzt_units = view.getInt32(496, le);
-  const bytesPerVoxel = datatypeBytes(datatype, bitpix);
-  const totalVoxels3D = nx * ny * nz;
-  const sliceSizeXY = nx * ny;
-
-  const orientation = sform_code !== 0 ? detectOrientation(srow_x, srow_y, srow_z) : 'RAS';
-
-  return {
-    version: 2,
-    ndim,
-    nx,
-    ny,
-    nz,
-    nt,
-    nu,
-    dx: Math.abs(dx) || 1,
-    dy: Math.abs(dy) || 1,
-    dz: Math.abs(dz) || 1,
-    dt: Math.abs(dt) || 0,
-    datatype,
-    bitpix,
-    voxOffset: opts.separateImg ? 0 : Math.max(544, rawVoxOffset),
-    scl_slope: scl_slope || 1,
-    scl_inter: scl_inter || 0,
-    littleEndian: le,
-    isGzip: opts.isGzip ?? false,
-    bytesPerVoxel,
-    totalVoxels3D,
-    sliceSizeXY,
-    volumeBytes: totalVoxels3D * bytesPerVoxel,
-    qform_code,
-    sform_code,
-    quatern_b,
-    quatern_c,
-    quatern_d,
-    qoffset_x,
-    qoffset_y,
-    qoffset_z,
-    srow_x,
-    srow_y,
-    srow_z,
-    descrip: '',
-    xyzt_units,
-    orientation,
-  };
-}
-
-/** Shared lenient/strict parser. Returns null only when `strict` is false. */
+/** Bounds are checked before the first read of each header layout. */
 export function parseNiiHeaderBytes(buf: Uint8Array, opts: ParseNiiHeaderOptions = {}): NiiHeader | null {
-  if (buf.length < 348) {
-    return invalid(opts, `Buffer too small for NIfTI header: ${buf.length} bytes`);
+  if (buf.length < 348) return invalid(opts, 'Buffer too small for NIfTI header: ' + buf.length + ' bytes');
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  const sizeLE = view.getInt32(0, true);
+  const le = sizeLE === 348 || sizeLE === 540;
+  const size = view.getInt32(0, le);
+  if (size !== 348 && size !== 540) return invalid(opts, 'Invalid NIfTI file (sizeof_hdr = ' + sizeLE + ')');
+  if (buf.length < size) return invalid(opts, 'Buffer too small for NIfTI-2 header: ' + buf.length + ' bytes');
+  const v2 = size === 540;
+  const magicOffset = v2 ? 4 : 344;
+  const magic = String.fromCharCode(...buf.subarray(magicOffset, magicOffset + 4));
+  const single = magic === (v2 ? 'n+2\0' : 'n+1\0');
+  const paired = magic === (v2 ? 'ni2\0' : 'ni1\0');
+  // Analyze 7.5 has no magic and unrelated fields where NIfTI stores the affine.
+  const analyze = !v2 && opts.separateImg && !single && !paired;
+  if (!single && !paired && !analyze) return invalid(opts, 'Invalid NIfTI file signature');
+  if (paired && !opts.separateImg) return invalid(opts, 'NIfTI header requires a companion .img');
+  const i16 = (offset: number) => view.getInt16(offset, le);
+  const i64 = (offset: number) => Number(view.getBigInt64(offset, le));
+  const real = (offset: number) => (v2 ? view.getFloat64(offset, le) : view.getFloat32(offset, le));
+  const dim = (i: number) => (v2 ? i64(16 + 8 * i) : i16(40 + 2 * i));
+  const pixdim = (i: number) => real(v2 ? 104 + 8 * i : 76 + 4 * i);
+  const ndim = dim(0);
+  if (ndim < 1 || ndim > 7) return invalid(opts, 'Invalid NIfTI dimension count: ' + ndim);
+  const dims = [1, 1, 1, 1, 1, 1, 1];
+  for (let i = 1; i <= ndim; i++) {
+    const n = dim(i);
+    if (!Number.isSafeInteger(n) || n < 1) return invalid(opts, 'Invalid NIfTI dimension ' + i + ': ' + n);
+    dims[i - 1] = n;
+  }
+  const [nx, ny, nz, nt, nu] = dims;
+  if (dims.slice(4).some((n) => n !== 1))
+    return invalid(opts, 'Only scalar NIfTI volumes with up to four dimensions are supported');
+  const datatype = i16(v2 ? 12 : 70);
+  const bitpix = i16(v2 ? 14 : 72);
+  if (![2, 4, 8, 16, 64, 256, 512, 768].includes(datatype)) {
+    return invalid(opts, 'Unsupported NIfTI datatype: ' + (DATATYPE_NAMES[datatype] ?? datatype));
+  }
+  const bytesPerVoxel = DATATYPE_MAP[datatype].bytes;
+  if (bitpix !== bytesPerVoxel * 8) return invalid(opts, 'NIfTI bitpix does not match datatype ' + datatype);
+
+  const rawOffset = v2 ? i64(168) : real(108);
+  // Legacy n+1 headers paired by file extension retain the historical offset 0.
+  // A real ni1/ni2 pair can have a nonzero prefix in its .img.
+  const voxOffset = opts.separateImg && single ? 0 : rawOffset;
+  if (!Number.isSafeInteger(voxOffset) || voxOffset < (opts.separateImg ? 0 : size + 4)) {
+    return invalid(opts, 'Invalid NIfTI voxel offset: ' + voxOffset);
+  }
+  const totalVoxels3D = nx * ny * nz;
+  const volumeBytes = totalVoxels3D * nt * bytesPerVoxel;
+  if (!Number.isSafeInteger(voxOffset + volumeBytes)) {
+    return invalid(opts, 'NIfTI dimensions exceed the safe byte address range');
   }
 
-  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-  const sizeofHdr_le = view.getInt32(0, true);
-  const sizeofHdr_be = view.getInt32(0, false);
-
-  if (sizeofHdr_le === 348) return parseNifti1(buf, view, true, opts);
-  if (sizeofHdr_be === 348) return parseNifti1(buf, view, false, opts);
-  if (sizeofHdr_le === 540) return parseNifti2(view, true, opts);
-  if (sizeofHdr_be === 540) return parseNifti2(view, false, opts);
-
-  return invalid(opts, `Invalid NIfTI file (sizeof_hdr = ${sizeofHdr_le})`);
-}
-
-/**
- * Host-side lenient parse. Keeps the historical ndim guard: files with an
- * implausible dimension count are treated as "not a NIfTI".
- */
-export function parseNiiHeaderQuick(buf: Uint8Array, opts?: { separateImg?: boolean }): NiiHeader | null {
-  const header = parseNiiHeaderBytes(buf, opts);
-  if (!header || header.ndim < 1 || header.ndim > 7) return null;
+  const step = v2 ? 8 : 4;
+  const quaternion = (i: number) => (analyze ? 0 : real((v2 ? 352 : 256) + step * i));
+  const row = (i: number) => [0, 1, 2, 3].map((j) => (analyze ? 0 : real((v2 ? 400 : 280) + step * (4 * i + j))));
+  const slope = analyze ? 1 : real(v2 ? 176 : 112);
+  const inter = analyze ? 0 : real(v2 ? 184 : 116);
+  // Zero and non-finite slopes disable both fields (including any stale intercept).
+  const scaled = Number.isFinite(slope) && slope !== 0;
+  if (scaled && !Number.isFinite(inter)) return invalid(opts, 'Invalid NIfTI scaling intercept');
+  const spacing = (i: number, fallback: number) => {
+    const value = Math.abs(pixdim(i));
+    return value > 0 && Number.isFinite(value) ? value : fallback;
+  };
+  const descStart = v2 ? 240 : 148;
+  const desc = buf.subarray(descStart, descStart + 80);
+  const end = desc.indexOf(0);
+  const header: NiiHeader = {
+    version: v2 ? 2 : 1,
+    ndim,
+    nx,
+    ny,
+    nz,
+    nt,
+    nu,
+    dx: spacing(1, 1),
+    dy: spacing(2, 1),
+    dz: spacing(3, 1),
+    dt: spacing(4, 0),
+    datatype,
+    bitpix,
+    voxOffset,
+    scl_slope: scaled ? slope : 1,
+    scl_inter: scaled ? inter : 0,
+    littleEndian: le,
+    isGzip: opts.isGzip ?? false,
+    bytesPerVoxel,
+    totalVoxels3D,
+    sliceSizeXY: nx * ny,
+    volumeBytes,
+    qfac: pixdim(0) < 0 ? -1 : 1,
+    qform_code: analyze ? 0 : v2 ? view.getInt32(344, le) : i16(252),
+    sform_code: analyze ? 0 : v2 ? view.getInt32(348, le) : i16(254),
+    quatern_b: quaternion(0),
+    quatern_c: quaternion(1),
+    quatern_d: quaternion(2),
+    qoffset_x: quaternion(3),
+    qoffset_y: quaternion(4),
+    qoffset_z: quaternion(5),
+    srow_x: row(0),
+    srow_y: row(1),
+    srow_z: row(2),
+    descrip: new TextDecoder().decode(desc.subarray(0, end < 0 ? 80 : end)),
+    xyzt_units: analyze ? 0 : v2 ? view.getInt32(500, le) : view.getUint8(123),
+    orientation: 'unknown',
+  };
+  const affine = declaredAffine(header);
+  if (affine) header.orientation = detectOrientation(...affine);
   return header;
 }
 
-/** Webview-side strict parse; throws with the same messages as before. */
+export function parseNiiHeaderQuick(buf: Uint8Array, opts?: { separateImg?: boolean }): NiiHeader | null {
+  return parseNiiHeaderBytes(buf, opts);
+}
+
 export function parseNiiHeader(buffer: ArrayBuffer, isGzip: boolean): NiiHeader {
   const header = parseNiiHeaderBytes(new Uint8Array(buffer), { isGzip, strict: true });
-  /* istanbul ignore next — strict mode always throws instead of returning null */
   if (!header) throw new Error('Invalid NIfTI file');
   return header;
 }
 
-/** Byte offset of timepoint `t` relative to `voxOffset` (3D frame size × t). */
+/** Byte offset of timepoint t relative to voxOffset. */
 export function timepointByteOffset(header: NiiHeader, t = 0): number {
   const nt = Math.max(1, header.nt || 1);
-  const tClamp = Math.max(0, Math.min(nt - 1, t | 0));
-  if (tClamp === 0) return 0;
-  const nx = header.nx || 1;
-  const ny = header.ny || 1;
-  const nz = header.nz || 1;
-  const bpv = Math.max(1, header.bytesPerVoxel || (header.bitpix || 8) / 8);
-  return tClamp * nx * ny * nz * bpv;
+  const tClamp = Math.max(0, Math.min(nt - 1, Math.trunc(t) || 0));
+  const bpv = header.bytesPerVoxel || (header.bitpix || 8) / 8;
+  return tClamp * header.nx * header.ny * header.nz * bpv;
 }

@@ -1,4 +1,5 @@
-import { readFileBytes, readRange, makeNiftiHeader, sformFromDirections, toU8 } from './header';
+import { readRange, makeNiftiHeader, sformFromDirections } from './header';
+import { readScalarVolume } from './scalar';
 import type { ParseOptions, ParsedVolume, VolumeFormat } from './types';
 
 /** MRC / MRC2014 cryo-EM volumes (`.mrc`, `.mrcs`). */
@@ -11,70 +12,65 @@ export const mrcFormat: VolumeFormat = {
     if (head.length < 1024) throw new Error('truncated MRC header');
     const view = new DataView(head.buffer, head.byteOffset, head.byteLength);
 
-    const nx = view.getInt32(0, true);
-    const ny = view.getInt32(4, true);
-    let nz = view.getInt32(8, true);
-    if (!(nx > 0 && ny > 0)) throw new Error('invalid MRC dimensions');
-    if (!(nz > 0)) nz = 1;
-
-    const mode = view.getInt32(12, true);
+    // MRC2014 machine stamp. Older writers may leave it unset (assume LE).
+    const le = !(head[212] === 0x11 && head[213] === 0x11);
+    const int = (offset: number) => view.getInt32(offset, le);
+    const float = (offset: number) => view.getFloat32(offset, le);
+    const dims = [int(0), int(4), int(8)];
+    if (dims.some((n) => n <= 0)) throw new Error('invalid MRC dimensions');
+    const [nx, ny, nz] = dims;
+    const mode = int(12);
     const datatype = mrcDatatype(mode);
-    const bytesPerVoxel = datatype === 2 || datatype === 256 ? 1 : datatype === 512 || datatype === 4 ? 2 : 4;
+    const nsymbt = int(92);
+    if (nsymbt < 0) throw new Error('invalid MRC extended header size');
 
-    const cellA = view.getFloat32(40, true);
-    const cellB = view.getFloat32(44, true);
-    const cellC = view.getFloat32(48, true);
-    const dx = cellA > 0 ? cellA / nx : 1;
-    const dy = cellB > 0 ? cellB / ny : 1;
-    const dz = cellC > 0 ? cellC / nz : 1;
-
-    const nsymbt = Math.max(0, view.getInt32(92, true));
-    const voxOffset = 1024 + nsymbt;
-
-    // mapc/mapr/maps describe how the stored columns/rows/sections map to
-    // the three cell axes. Most files use the identity mapping.
-    const axisMap = [view.getInt32(64, true), view.getInt32(68, true), view.getInt32(72, true)];
-    let sform: number[][] | undefined;
-    if (
-      axisMap.every((v) => v >= 1 && v <= 3) &&
-      new Set(axisMap).size === 3 &&
-      !(axisMap[0] === 1 && axisMap[1] === 2 && axisMap[2] === 3)
-    ) {
-      const directions = [
-        [0, 0, 0],
-        [0, 0, 0],
-        [0, 0, 0],
-      ];
-      axisMap.forEach((axis, column) => {
-        directions[column][axis - 1] = 1;
+    // MAPC/MAPR/MAPS refer to cell axes, not the storage order. MX/MY/MZ
+    // describe the full sampled cell, which may exceed this cropped volume.
+    const axes = [int(64), int(68), int(72)];
+    if (!axes.some(Boolean)) axes.splice(0, 3, 1, 2, 3);
+    if (!axes.every((v) => v >= 1 && v <= 3) || new Set(axes).size !== 3) throw new Error('invalid MRC axis mapping');
+    const cell = [float(40), float(44), float(48)];
+    const grid = [int(28), int(32), int(36)];
+    const angles = [float(52), float(56), float(60)];
+    if (angles.some((v) => v !== 0 && Math.abs(v - 90) > 1e-4))
+      throw new Error('non-orthogonal MRC unit cells are not supported');
+    const spacing = axes.map((axis, i) => {
+      const count = grid[axis - 1] || dims[i];
+      const length = cell[axis - 1];
+      if (count < 1 || length < 0 || !Number.isFinite(length)) throw new Error('invalid MRC cell sampling');
+      return length > 0 ? length / count : 1;
+    }) as [number, number, number];
+    const directions = axes.map((axis) => [1, 2, 3].map((i) => Number(i === axis)));
+    const origin: [number, number, number] = [float(196), float(200), float(204)];
+    if (!origin.every(Number.isFinite)) throw new Error('invalid MRC origin');
+    if (!origin.some(Boolean)) {
+      const starts = [int(16), int(20), int(24)];
+      axes.forEach((axis, i) => {
+        origin[axis - 1] = starts[i] * spacing[i];
       });
-      sform = sformFromDirections(directions, [dx, dy, dz], [0, 0, 0]);
     }
-
     const header = makeNiftiHeader({
       nx,
       ny,
       nz,
-      dx,
-      dy,
-      dz,
+      dx: spacing[0],
+      dy: spacing[1],
+      dz: spacing[2],
       datatype,
-      voxOffset,
-      sform,
-      descrip: `MRC mode ${mode} (${nx}×${ny}×${nz})`,
+      voxOffset: 1024 + nsymbt,
+      sform: sformFromDirections(directions, spacing, origin),
+      descrip: `MRC mode ${mode} (${nx}×${ny}×${nz}), cell units Å`,
     });
-
-    if (opts.memory) {
-      // Keep the whole file so header.voxOffset stays absolute (zero-copy).
-      const source = toU8(await readFileBytes(filePath));
-      if (source.length < voxOffset + nx * ny * nz * bytesPerVoxel) {
-        throw new Error('truncated MRC voxel data');
-      }
-      return { header, rawData: source };
-    }
-
-    // Remote-SSH: slices are pread from the original .mrc/.mrcs file.
-    return { header, dataPath: filePath };
+    return readScalarVolume({
+      filePath,
+      dataPath: filePath,
+      detached: false,
+      memory: opts.memory,
+      header,
+      encoding: 'raw',
+      swap: !le && header.bytesPerVoxel > 1,
+      skip: 0,
+    });
   },
 };
 

@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const esbuild = require('esbuild');
 
-let RegistrationController;
+let RegistrationController, matchesAlignmentReference;
 let ready;
 
 async function load() {
@@ -17,7 +17,7 @@ async function load() {
       format: 'cjs',
       outfile,
     });
-    RegistrationController = require(outfile).RegistrationController;
+    ({ RegistrationController, matchesAlignmentReference } = require(outfile));
   })();
   return ready;
 }
@@ -109,7 +109,15 @@ class FakeWorker {
 function setup(t) {
   FakeWorker.instances = [];
 
-  const ids = ['reg-status', 'reg-status-text', 'reg-fill', 'btn-reg-mni', 'btn-reg-custom', 'btn-align', 'btn-reg-cancel'];
+  const ids = [
+    'reg-status',
+    'reg-status-text',
+    'reg-fill',
+    'btn-reg-mni',
+    'btn-reg-custom',
+    'btn-align',
+    'btn-reg-cancel',
+  ];
   const els = new Map(ids.map((id) => [id, makeElement()]));
   const originalDocument = globalThis.document;
   globalThis.document = { getElementById: (id) => els.get(id) ?? null };
@@ -227,7 +235,7 @@ test('startRegistration requests the template and disables the action buttons', 
   controller.startRegistration('mni');
   await tick();
 
-  assert.deepEqual(host.posts, [{ type: 'getTemplate', mode: 'mni' }]);
+  assert.deepEqual(host.posts, [{ type: 'getTemplate', mode: 'mni', requestId: 1 }]);
   assert.equal(controller.isBusy(), true);
   assert.equal(els.get('reg-status').classList.contains('busy'), true);
   assert.equal(els.get('btn-reg-cancel').style.display, 'inline-block');
@@ -363,4 +371,175 @@ test('startAlign without two compared images only shows a toast', async (t) => {
   assert.equal(controller.isBusy(), false);
   assert.equal(host.toasts.length, 1);
   assert.match(host.toasts[0], /compare mode/);
+});
+
+test('align uses the selected timepoint, qform, spatial units, and both intensity scales', async (t) => {
+  await load();
+  const { host, controller, workers } = setup(t);
+  host.getTimeIndex = () => 1;
+  for (const img of host.images) {
+    img.header.nt = 2;
+    img.header.sform_code = 0;
+    img.header.qform_code = 1;
+    img.header.qfac = -1;
+    img.header.xyzt_units = 3;
+    img.header.dx = 1000;
+    img.header.dy = 2000;
+    img.header.dz = 3000;
+    img.data = Float32Array.from({ length: 240 }, (_, i) => i);
+    img.slope = 2;
+    img.inter = 5;
+  }
+  await controller.startAlign(1);
+  await tick();
+  const msg = workers[0].messages[0];
+  for (const frame of [msg.moving, msg.templateVolume]) {
+    assert.equal(new Float32Array(frame.data)[0], 245);
+    assert.equal(frame.srow_x[0], 1);
+    assert.equal(frame.srow_y[1], 2);
+    assert.equal(frame.srow_z[2], -3);
+  }
+});
+
+test('a failed or cancelled alignment does not overwrite an existing transform', async (t) => {
+  await load();
+  const { host, controller, workers, els } = setup(t);
+  const previous = { m: regResult().alignM, ref: 'old' };
+  host.images[0].align = previous;
+  await controller.startAlign(1);
+  await tick();
+  workers[0].onmessage({ data: regResult({ alignM: new Array(16).fill(0) }) });
+  assert.equal(host.images[0].align, previous);
+  assert.equal(els.get('reg-status').classList.contains('fail'), true);
+  await controller.startAlign(1);
+  await tick();
+  await controller.cancel();
+  workers[1].onmessage({ data: regResult() });
+  assert.equal(host.images[0].align, previous);
+  assert.equal(host.calls.enterCompareOverlayUI, 0);
+});
+
+test('registration worker preserves an identical phantom, rejects flat or degenerate images', (t) => {
+  const prior = globalThis.self;
+  t.after(() => {
+    if (prior === undefined) delete globalThis.self;
+    else globalThis.self = prior;
+  });
+  const replies = [];
+  globalThis.self = {
+    postMessage: (m) => {
+      if (m.type !== 'regProgress') replies.push(m);
+    },
+  };
+  const code = esbuild.buildSync({
+    entryPoints: [path.resolve(__dirname, '../webview/regWorker.ts')],
+    bundle: true,
+    write: false,
+    platform: 'browser',
+    format: 'iife',
+  });
+  new Function(code.outputFiles[0].text)();
+  const n = 32;
+  const phantom = (dx, dy, dz) =>
+    Float32Array.from({ length: n ** 3 }, (_, i) => {
+      const x = (i % n) - dx,
+        y = (Math.floor(i / n) % n) - dy,
+        z = Math.floor(i / (n * n)) - dz;
+      return (
+        100 * Math.exp(-((x - 17) ** 2 + (y - 13) ** 2 + (z - 16) ** 2) / 80) +
+        300 * Math.exp(-((x - 22) ** 2 + (y - 19) ** 2 + (z - 12) ** 2) / 40)
+      );
+    });
+  const templateVolume = {
+    dims: [n, n, n],
+    data: phantom(0, 0, 0).buffer,
+    srow_x: [1, 0, 0, 0],
+    srow_y: [0, 1, 0, 0],
+    srow_z: [0, 0, 1, 0],
+  };
+  const moving = { ...templateVolume, datatype: 16, slope: 1, inter: 0, littleEndian: true };
+  function run(changes) {
+    self.onmessage({
+      data: { type: 'initReg', mode: 'custom', tplName: 'ref', templateVolume, moving: { ...moving, ...changes } },
+    });
+    return replies.pop();
+  }
+  const good = run({});
+  assert.equal(good.type, 'regResult');
+  assert.deepEqual(good.alignM, regResult().alignM);
+  // Equal voxel data with a different moving-world origin should map the
+  // template world directly to the same moving voxel coordinates.
+  const shifted = run({ srow_x: [1, 0, 0, 200], srow_y: [0, 1, 0, -130], srow_z: [0, 0, 1, 45] });
+  assert.equal(shifted.type, 'regResult');
+  shifted.alignM.forEach((value, i) => assert.ok(Math.abs(value - good.alignM[i]) < 1e-6));
+  // Shift the signal itself and check the mapped landmarks, independent
+  // of the optimizer's reported cost.
+  const delta = [3, -2, 1];
+  const m = run({ data: phantom(...delta).buffer }).alignM;
+  for (const p of [
+    [17, 13, 16],
+    [22, 19, 12],
+  ]) {
+    const error = p.map(
+      (v, i) => m[4 * i] * p[0] + m[4 * i + 1] * p[1] + m[4 * i + 2] * p[2] + m[4 * i + 3] - v - delta[i],
+    );
+    assert.ok(Math.hypot(...error) < 1, 'landmark error must be below one voxel');
+  }
+  assert.match(run({ data: new Float32Array(n ** 3).buffer }).message, /contrast/);
+  assert.match(run({ srow_z: [0, 0, 0, 0] }).message, /transform/);
+});
+
+test('cancelling during full-volume load or a template request prevents stale launches', async (t) => {
+  await load();
+  const { host, controller, workers } = setup(t);
+  const pending = controller.startRegistration('mni');
+  await controller.cancel();
+  await pending;
+  assert.equal(host.posts.length, 0);
+  const loading = controller.startAlign(1);
+  await controller.cancel();
+  await loading;
+  assert.equal(workers.length, 0);
+  await controller.startRegistration('mni');
+  const first = host.posts[0].requestId;
+  await controller.cancel();
+  await controller.startRegistration('mni');
+  const second = host.posts[1].requestId;
+  assert.notEqual(first, second);
+  controller.handleTemplateData({ mode: 'mni', name: 'old', requestId: first, bytes: 8 });
+  controller.handleHostFailure('stale load', false, first);
+  assert.equal(controller.isBusy(), true);
+  controller.handleTemplateData({ mode: 'mni', name: 'new', requestId: second, bytes: new Uint8Array([1, 2]) });
+  await tick();
+  assert.equal(workers.length, 1);
+  assert.equal(workers[0].messages[0].tplName, 'new');
+  assert.deepEqual([...workers[0].messages[0].template], [1, 2]);
+});
+
+test('registration applies only to the original reference, even with duplicate names', async (t) => {
+  await load();
+  const { host, controller, workers } = setup(t);
+  const src = host.images[0];
+  src.name = 'MNI';
+  await controller.startRegistration('custom');
+  controller.handleTemplateData({ mode: 'custom', name: 'MNI.nii.gz', bytes: 8 });
+  await tick();
+  workers[0].onmessage({ data: regResult() });
+  assert.equal(host.images.length, 3);
+  assert.equal(matchesAlignmentReference(src, host.images[2]), true);
+  assert.equal(matchesAlignmentReference(src, src), false);
+  assert.equal(matchesAlignmentReference(src, makeImage('MNI', 1)), false);
+
+  await controller.startRegistration('custom');
+  controller.handleTemplateData({ mode: 'custom', name: 'MNI.nii.gz', bytes: 8 });
+  await tick();
+  workers[1].onmessage({ data: regResult() });
+  assert.equal(host.images.length, 3, 'same template grid and data can be reused');
+  await controller.startRegistration('custom');
+  controller.handleTemplateData({ mode: 'custom', name: 'MNI.nii.gz', bytes: 8 });
+  await tick();
+  workers[2].onmessage({ data: regResult({ tplData: new Float32Array(120).fill(4).buffer }) });
+  assert.equal(host.images.length, 4);
+  assert.equal(matchesAlignmentReference(src, host.images[2]), false);
+  assert.equal(matchesAlignmentReference(src, host.images[3]), true);
 });

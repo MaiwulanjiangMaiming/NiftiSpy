@@ -22,6 +22,7 @@ export interface CompareRendererHost {
   getImages(): VolumeImage[];
   getImage(which: 0 | 1): VolumeImage | null;
   getSliceIdx(): Record<Axis, number>;
+  getTimeIdx?(): number;
   getLayout(): 'overlay' | 'sideBySide';
   getOverlayOpacity(): number;
   getCanvases(): Record<CompareAxis, HTMLCanvasElement>;
@@ -158,7 +159,7 @@ export class CompareRenderer {
     if (this.host.getImages().length < 2) return;
     const img0 = this.host.getImage(0);
     const img1 = this.host.getImage(1);
-    if (!img0 || !img1) return;
+    if (!img0?.header || !img1?.header) return;
     const h0 = img0.header;
     const h1 = img1.header;
     const sliceIdx = this.host.getSliceIdx();
@@ -179,12 +180,8 @@ export class CompareRenderer {
       const slice0 = img0.data
         ? this.host.extractSliceFromImage(img0, axis, idx0)
         : (img0.preview?.[axis] ?? new Float32Array(0));
-      // World-coordinate resampling is ONLY meaningful once img1 carries an
-      // align transform (Align button). Unaligned overlay simply stacks img1's
-      // native slice (like the SBS right half) - resampling an unregistered
-      // pair through world space blanks most of the layer when the two scans'
-      // origins/orientations differ.
-      const resample1 = !!img1.align;
+      // Overlay and pointer values share the reference image's world grid.
+      const resample1 = !!img1.align || this.host.getLayout() === 'overlay';
       const slice1r = resample1 && img1.data ? this.resampleOverlaySlice(img0, img1, axis, idx0) : null;
       // img1 not yet loaded: skip the layer entirely (overlay), or show its
       // native preview slice in the SBS right half.
@@ -245,17 +242,17 @@ export class CompareRenderer {
       const overlayLabel = document.getElementById(`overlay-label-${axis}`);
       if (overlayLabel) {
         overlayLabel.textContent = img1.name;
-        overlayLabel.style.display = this.host.getLayout() === 'overlay' ? '' : 'none';
+        overlayLabel.style.display = this.host.getLayout() === 'overlay' ? 'block' : 'none';
       }
       const sbsL = document.getElementById(`sbs-l-${axis}`);
       const sbsR = document.getElementById(`sbs-r-${axis}`);
       if (sbsL) {
         sbsL.textContent = img0.name;
-        sbsL.style.display = this.host.getLayout() === 'sideBySide' ? '' : 'none';
+        sbsL.style.display = this.host.getLayout() === 'sideBySide' ? 'block' : 'none';
       }
       if (sbsR) {
         sbsR.textContent = img1.name;
-        sbsR.style.display = this.host.getLayout() === 'sideBySide' ? '' : 'none';
+        sbsR.style.display = this.host.getLayout() === 'sideBySide' ? 'block' : 'none';
       }
     }
     if (!changedAxis) {
@@ -325,7 +322,7 @@ export class CompareRenderer {
   ): HTMLCanvasElement {
     const { width, level } = this.host.getWindow();
     const key =
-      `${getImageUid(img)}:${axis}:${sliceIndex}:${img.colormap}:` +
+      `${this.host.getTimeIdx?.() ?? 0}:${getImageUid(img)}:${img.data?.byteLength ?? 0}:${axis}:${sliceIndex}:${img.colormap}:` +
       (useGlobalWindow ? `${width.toFixed(4)}:${level.toFixed(4)}` : 'auto');
     const hit = compareSliceCanvasCache.get(key);
     // Dimension guard: if the underlying volume data was replaced in place
@@ -361,7 +358,7 @@ export class CompareRenderer {
     // data byte length so a preview->full-resolution upgrade naturally
     // invalidates stale slices.
     const cacheKey =
-      `${getImageUid(img0)}:${getImageUid(img1)}:` +
+      `${this.host.getTimeIdx?.() ?? 0}:${getImageUid(img0)}:${getImageUid(img1)}:` +
       `${img1.align ? img1.align.m.join(',') : 'native'}:` +
       `${img1.data ? img1.data.byteLength : 0}:${axis}:${sliceIdx0}`;
 
@@ -396,45 +393,7 @@ export class CompareRenderer {
     const result = new Float32Array(outW * outH);
     if (!d0 || !d1) return { data: result, w: outW, h: outH };
 
-    const n1x = h1!.nx,
-      n1y = h1!.ny,
-      n1z = h1!.nz;
-    const slope1 = img1.slope || 1;
-    const inter1 = img1.inter || 0;
-
-    const getVoxel1Lerp = (vx: number, vy: number, vz: number): number => {
-      if (vx < -0.5 || vx > n1x - 0.5 || vy < -0.5 || vy > n1y - 0.5 || vz < -0.5 || vz > n1z - 0.5) return NaN;
-      const x0 = Math.floor(vx),
-        y0 = Math.floor(vy),
-        z0 = Math.floor(vz);
-      const x1 = Math.min(x0 + 1, n1x - 1),
-        y1 = Math.min(y0 + 1, n1y - 1),
-        z1 = Math.min(z0 + 1, n1z - 1);
-      const fx = vx - x0,
-        fy = vy - y0,
-        fz = vz - z0;
-      const cx0 = Math.max(0, x0),
-        cy0 = Math.max(0, y0),
-        cz0 = Math.max(0, z0);
-
-      const v000 = d1[cz0 * n1y * n1x + cy0 * n1x + cx0] * slope1 + inter1;
-      const v100 = d1[cz0 * n1y * n1x + cy0 * n1x + x1] * slope1 + inter1;
-      const v010 = d1[cz0 * n1y * n1x + y1 * n1x + cx0] * slope1 + inter1;
-      const v110 = d1[cz0 * n1y * n1x + y1 * n1x + x1] * slope1 + inter1;
-      const v001 = d1[z1 * n1y * n1x + cy0 * n1x + cx0] * slope1 + inter1;
-      const v101 = d1[z1 * n1y * n1x + cy0 * n1x + x1] * slope1 + inter1;
-      const v011 = d1[z1 * n1y * n1x + y1 * n1x + cx0] * slope1 + inter1;
-      const v111 = d1[z1 * n1y * n1x + y1 * n1x + x1] * slope1 + inter1;
-
-      const c00 = v000 * (1 - fx) + v100 * fx;
-      const c10 = v010 * (1 - fx) + v110 * fx;
-      const c01 = v001 * (1 - fx) + v101 * fx;
-      const c11 = v011 * (1 - fx) + v111 * fx;
-      const c0 = c00 * (1 - fy) + c10 * fy;
-      const c1 = c01 * (1 - fy) + c11 * fy;
-      return c0 * (1 - fz) + c1 * fz;
-    };
-
+    const getVoxel1Lerp = this.sampler(img1);
     for (let j = 0; j < outH; j++) {
       for (let i = 0; i < outW; i++) {
         let vx0: number, vy0: number, vz0: number;
@@ -499,8 +458,52 @@ export class CompareRenderer {
     return { data: result, w: outW, h: outH };
   }
 
+  private sampler(img1: VolumeImage) {
+    const h1 = img1.header!;
+    const n = h1.nx * h1.ny * h1.nz;
+    const t = Math.min(this.host.getTimeIdx?.() ?? 0, Math.max(0, (h1.nt || 1) - 1));
+    const d1 = img1.data!.subarray(t * n, (t + 1) * n);
+    const n1x = h1!.nx,
+      n1y = h1!.ny,
+      n1z = h1!.nz;
+    const slope1 = img1.slope || 1;
+    const inter1 = img1.inter || 0;
+
+    return (vx: number, vy: number, vz: number): number => {
+      if (vx < -0.5 || vx > n1x - 0.5 || vy < -0.5 || vy > n1y - 0.5 || vz < -0.5 || vz > n1z - 0.5) return NaN;
+      const x0 = Math.floor(vx),
+        y0 = Math.floor(vy),
+        z0 = Math.floor(vz);
+      const x1 = Math.min(x0 + 1, n1x - 1),
+        y1 = Math.min(y0 + 1, n1y - 1),
+        z1 = Math.min(z0 + 1, n1z - 1);
+      const fx = vx - x0,
+        fy = vy - y0,
+        fz = vz - z0;
+      const cx0 = Math.max(0, x0),
+        cy0 = Math.max(0, y0),
+        cz0 = Math.max(0, z0);
+
+      const v000 = d1[cz0 * n1y * n1x + cy0 * n1x + cx0] * slope1 + inter1;
+      const v100 = d1[cz0 * n1y * n1x + cy0 * n1x + x1] * slope1 + inter1;
+      const v010 = d1[cz0 * n1y * n1x + y1 * n1x + cx0] * slope1 + inter1;
+      const v110 = d1[cz0 * n1y * n1x + y1 * n1x + x1] * slope1 + inter1;
+      const v001 = d1[z1 * n1y * n1x + cy0 * n1x + cx0] * slope1 + inter1;
+      const v101 = d1[z1 * n1y * n1x + cy0 * n1x + x1] * slope1 + inter1;
+      const v011 = d1[z1 * n1y * n1x + y1 * n1x + cx0] * slope1 + inter1;
+      const v111 = d1[z1 * n1y * n1x + y1 * n1x + x1] * slope1 + inter1;
+
+      const c00 = v000 * (1 - fx) + v100 * fx;
+      const c10 = v010 * (1 - fx) + v110 * fx;
+      const c01 = v001 * (1 - fx) + v101 * fx;
+      const c11 = v011 * (1 - fx) + v111 * fx;
+      const c0 = c00 * (1 - fy) + c10 * fy;
+      const c1 = c01 * (1 - fy) + c11 * fy;
+      return c0 * (1 - fz) + c1 * fz;
+    };
+  }
   /**
-   * Nearest-voxel intensity of `img` at a world point, honoring a stored align
+   * Interpolated intensity of `img` at a world point, honoring a stored align
    * transform if present. Used by hover/coordinate readouts in compare mode.
    * Returns null when the point falls outside the volume.
    */
@@ -508,7 +511,7 @@ export class CompareRenderer {
     if (!img.data) return null;
     const h = img.header;
     let vx: number, vy: number, vz: number;
-    if (img.align) {
+    if (img.align && img !== this.host.getImage?.(0)) {
       const m = img.align.m;
       vx = m[0] * wx + m[1] * wy + m[2] * wz + m[3];
       vy = m[4] * wx + m[5] * wy + m[6] * wz + m[7];
@@ -516,11 +519,8 @@ export class CompareRenderer {
     } else {
       [vx, vy, vz] = worldToVoxel(h!, wx, wy, wz);
     }
-    const ix = Math.round(vx),
-      iy = Math.round(vy),
-      iz = Math.round(vz);
-    if (ix < 0 || ix >= h!.nx || iy < 0 || iy >= h!.ny || iz < 0 || iz >= h!.nz) return null;
-    return img.data[iz * h!.ny * h!.nx + iy * h!.nx + ix] * (img.slope || 1) + (img.inter || 0);
+    const sampled = this.sampler(img)(vx, vy, vz);
+    return Number.isFinite(sampled) ? sampled : null;
   }
 
   private paintOverlaySlice(
@@ -614,17 +614,15 @@ export class CompareRenderer {
     ctx.restore();
 
     // Overlay image (img1) - same screen rect as img0 (same physical extent)
-    // but drawn with its own pixel dims. Flips follow the SBS painter's rule:
-    // an ALIGNED slice was resampled in img0's voxel frame (use img0's flips);
-    // a NATIVE slice is in img1's storage order (use img1's own flips).
+    // Both layers use the reference grid, even when resampled at a finer pitch.
     if (data1 && data1.length > 0) {
-      const flips1 = img1.align ? flips : computeFlipsForHeader(img1.header!)[axis as CompareAxis];
+      const flips1 = flips;
       const tc1 = this.renderSliceToTempCanvasCached(img1, axis, idx0, data1, w1, h1_, true);
       const scaleX1 = flips1.flipX ? (-cw * dpr) / w1 : (cw * dpr) / w1;
       const scaleY1 = flips1.flipY ? (ch * dpr) / h1_ : (-ch * dpr) / h1_;
 
       ctx.save();
-      ctx.translate(offsetX, offsetY);
+      ctx.translate((imgLeft + (flips1.flipX ? cw : 0)) * dpr, (imgTop + (flips1.flipY ? 0 : ch)) * dpr);
       ctx.scale(scaleX1, scaleY1);
       ctx.globalAlpha = this.host.getOverlayOpacity();
       ctx.drawImage(tc1, 0, 0);

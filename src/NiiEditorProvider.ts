@@ -2,19 +2,21 @@ import * as vscode from 'vscode';
 import * as path from 'path';
 import * as fs from 'fs';
 import * as os from 'os';
+import { remoteIdentity, forwardProxyUrl } from './proxy/remoteDispatch';
+import { localFilePath } from './proxy/types';
 import { LocalFileProxy } from './LocalFileProxy';
 import { disposeHostSliceAgent, fetchHostSlice } from './proxy/hostRelay';
 import { encodePreviewFrame } from './proxy/previewTransport';
 import { LoadQueue } from './editor/loadQueue';
 import { computeVoxelStats } from './editor/stats';
 import { buildViewerHtml } from './editor/html';
-import { LocalVolumeLoader } from './editor/localLoader';
+import { LocalVolumeLoader, type RemoteHttpFallback } from './editor/localLoader';
 import { VolumeCache } from './VolumeCache';
-import { getNativeBindings } from './nativeBridge';
-import { parseNiiHeaderQuick, type NiiHeader } from './nifti/headerParser';
+import { getNativeBindings, setNativeAccelerationPolicy } from './nativeBridge';
+import type { NiiHeader } from './nifti/headerParser';
 import { prepareParsedPayload } from './formats/payload';
 import { findVolumeFormat, VOLUME_EXTENSIONS } from './formats/registry';
-import { removeTempVolumes } from './formats/header';
+import { removeTempVolumes, writeTempVolume, setMaterializedCacheEnabled } from './formats/header';
 import type { ParsedVolume, VolumeFormat } from './formats/types';
 import { isWanRemote, shouldUseSliceMode } from './remoteEnv';
 import { resolveAnalyzePair, isAnalyzeHeaderPath } from './io/analyzePair';
@@ -64,35 +66,16 @@ export class NiiEditorProvider implements vscode.CustomReadonlyEditorProvider {
   private cacheStatusBarItem: vscode.StatusBarItem | null = null;
   private debugStatusBarItem: vscode.StatusBarItem | null = null;
   private nativeFallbackWarned = false;
+  private readonly wasmReadyPanels = new Set<string>();
   private perfChannel: vscode.OutputChannel | null = null;
-  /** Materialized raw volumes (npz/mgz/gzip nrrd/...) per webview. */
+  /** Materialized raw volumes (npz/mgz/gzip nrrd/...) per load. */
   private parsedTempFiles = new Map<string, string[]>();
   // Remote-SSH fast-path fallback contexts, keyed by per-dispatch loadId.
   // If the webview cannot fetch the port-forwarded proxy URL (forwarding
   // blocked, CSP, tunnel hiccup), it reports back and we fall back to the
   // chunked postMessage transfer from this stashed context.
-  private remoteHttpFallbacks = new Map<
-    string,
-    {
-      webview: vscode.Webview;
-      fsPath: string;
-      fileSize: number;
-      validationToken: string;
-      signal: AbortSignal;
-      isGzip: boolean;
-    }
-  >();
-  // Same idea for host-parsed formats: re-read the volume in the host and
-  // push it as cachedVolume when the forwarded proxy URL is unreachable.
-  private parsedRemoteFallbacks = new Map<
-    string,
-    {
-      webview: vscode.Webview;
-      uri: vscode.Uri;
-      format: VolumeFormat;
-      signal: AbortSignal;
-    }
-  >();
+  private readonly remoteHttpFallbacks = new Map<string, RemoteHttpFallback>();
+  private readonly pendingFallbacks = new Set<string>();
   private loadIdCounter = 0;
   private readonly loader: LocalVolumeLoader;
 
@@ -118,6 +101,17 @@ export class NiiEditorProvider implements vscode.CustomReadonlyEditorProvider {
   ) {
     this.volumeCache = volumeCache;
     this.loadQueue = new LoadQueue();
+    this.applyPolicy();
+    const changes = vscode.workspace.onDidChangeConfiguration?.((event) => {
+      if (
+        event.affectsConfiguration('niftispy.nativeAcceleration') ||
+        event.affectsConfiguration('niftispy.remoteCacheBudgetMB')
+      ) {
+        this.applyPolicy();
+        if (this.nativeStatusBarItem) this.updateNativeStatus();
+      }
+    });
+    if (changes) this.context.subscriptions.push(changes);
     this.cacheStatusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 97);
     this.updateCacheStatusBar();
     this.cacheStatusBarItem.show();
@@ -154,6 +148,32 @@ export class NiiEditorProvider implements vscode.CustomReadonlyEditorProvider {
     });
   }
 
+  private applyPolicy(): 'auto' | 'off' | 'force' {
+    const config = vscode.workspace.getConfiguration('niftispy');
+    const policy = config.get<'off' | 'auto' | 'force'>('nativeAcceleration', 'auto');
+    setNativeAccelerationPolicy(policy);
+    setMaterializedCacheEnabled(config.get<number>('remoteCacheBudgetMB', 4096) > 0);
+    return policy;
+  }
+
+  private updateNativeStatus(): void {
+    const policy = this.applyPolicy();
+    const native = policy !== 'off' && getNativeBindings();
+    const wasm = this.wasmReadyPanels.size > 0;
+    const status = (this.nativeStatusBarItem ??= vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 98));
+    status.text = native
+      ? '$(bolt) NiftiSpy: Native available' + (wasm ? ' + WASM' : '')
+      : '$(code) NiftiSpy: ' + (wasm ? 'WASM + JS' : 'JS');
+    status.color = new vscode.ThemeColor(
+      !native && policy === 'force' ? 'notificationsWarningIcon.foreground' : 'statusBar.foreground',
+    );
+    status.show();
+    if (!native && policy === 'force' && !this.nativeFallbackWarned) {
+      this.nativeFallbackWarned = true;
+      void vscode.window.showInformationMessage('NiftiSpy: Native acceleration unavailable. Using JavaScript.');
+    }
+  }
+
   /** Toggle debug mode on/off (bound to status bar click command). */
   public toggleDebugMode(): void {
     this.debugMode = !this.debugMode;
@@ -174,14 +194,11 @@ export class NiiEditorProvider implements vscode.CustomReadonlyEditorProvider {
   }
 
   private logPerf(line: string): void {
-    if (!this.perfChannel) return;
-    // Always append to the channel buffer (cheap), but only auto-reveal
-    // the panel when debug mode is on. This way, if a user turns on debug
-    // mode AFTER loading a file, they can still scroll up to see history.
+    if (!this.perfChannel || !this.debugMode) return;
+    // Diagnostic output is opt-in. Redact URLs including capability tokens.
+    line = line.replace(/(?:https?|file|vscode-remote):\/\/[^\s]+/gi, '[redacted]').slice(0, 2048);
     this.perfChannel.appendLine(line);
-    if (this.debugMode) {
-      this.perfChannel.show(true);
-    }
+    this.perfChannel.show(true);
     this.persistDiag(line);
   }
 
@@ -199,7 +216,8 @@ export class NiiEditorProvider implements vscode.CustomReadonlyEditorProvider {
         this.diagFile = path.join(dir, 'niftispy-webview.log');
         const version = (this.context.extension?.packageJSON?.version as string | undefined) || '?';
         const stamp = `${new Date().toISOString()} NiftiSpy ${version} remote=${vscode.env.remoteName || 'local'}\n`;
-        fs.writeFileSync(this.diagFile, stamp, 'utf8');
+        fs.writeFileSync(this.diagFile, stamp, { mode: 0o600 });
+        fs.chmodSync(this.diagFile, 0o600);
         this.diagBytes = stamp.length;
       } catch {
         this.diagFile = '';
@@ -269,7 +287,7 @@ export class NiiEditorProvider implements vscode.CustomReadonlyEditorProvider {
       void webview.postMessage({ type: 'sliceResponse', requestId, axis, index, factor, ...payload });
 
     const base = this.proxy?.internalFileUrl(entryId);
-    if (!base) {
+    if (!base || !entry || entry.webviewId !== webviewId) {
       reply({ error: `proxy entry ${entryId || '(none)'} is not registered` });
       return;
     }
@@ -280,7 +298,10 @@ export class NiiEditorProvider implements vscode.CustomReadonlyEditorProvider {
     const sliceUrl = `${base.replace(/\/file\/\d+$/, '/slice/' + entryId)}/${axis}/${index}${query}`;
     const cancelKey = `${webviewId}:${requestId}`;
     const controller = new AbortController();
-    if (requestId) this.hostSliceCancels.set(cancelKey, controller);
+    if (requestId) {
+      this.cancelHostSlice(webviewId, requestId);
+      this.hostSliceCancels.set(cancelKey, controller);
+    }
     const startedAt = performance.now();
     try {
       const result = await fetchHostSlice(sliceUrl, {
@@ -290,6 +311,7 @@ export class NiiEditorProvider implements vscode.CustomReadonlyEditorProvider {
         signal: controller.signal,
       });
 
+      if (controller.signal.aborted || !this.proxy?.getEntry(entryId)) return;
       if (transport >= 2) {
         reply({
           width: result.width,
@@ -336,8 +358,12 @@ export class NiiEditorProvider implements vscode.CustomReadonlyEditorProvider {
     } catch (err) {
       // The webview cancels superseded requests explicitly; an AbortError is
       // an expected outcome, not a load failure worth reporting.
-      if (isAbortError(err)) return;
-      reply({ error: errorMessage(err) });
+      if (controller.signal.aborted || isAbortError(err) || !this.proxy?.getEntry(entryId)) return;
+      if (entry.stale && !entry.notified) {
+        entry.notified = true;
+        void vscode.window.showWarningMessage('NiftiSpy: Image changed on disk. Reopen the image to refresh it.');
+      }
+      reply({ error: entry.stale ? 'Image changed on disk. Reopen the image.' : errorMessage(err) });
       this.logPerf(`[host-slice] ${axis} idx=${index} failed: ${errorMessage(err)}`);
     } finally {
       if (requestId && this.hostSliceCancels.get(cancelKey) === controller) {
@@ -361,7 +387,6 @@ export class NiiEditorProvider implements vscode.CustomReadonlyEditorProvider {
       const lines: string[] = [];
       lines.push('┌─────────────────────────────────────────────────────────────┐');
       lines.push(`│ NiftiSpy Load Performance Report  —  ${new Date().toLocaleTimeString()}${envTag}`);
-      lines.push(`│ File: ${msg.fileName || '(unknown)'}`);
       lines.push(`│ Format: ${msg.isGzip ? '.nii.gz' : '.nii'}   Voxel data: ${voxelMB} MB`);
       lines.push('├─────────────────────────────────────────────────────────────┤');
       lines.push('│ EXTENSION HOST (Node.js)');
@@ -468,6 +493,9 @@ export class NiiEditorProvider implements vscode.CustomReadonlyEditorProvider {
       entry.abortController.abort();
     }
     this.activeWebviews.clear();
+    this.wasmReadyPanels.clear();
+    this.remoteHttpFallbacks.clear();
+    this.pendingFallbacks.clear();
     for (const [, controller] of this.hostSliceCancels) controller.abort();
     this.hostSliceCancels.clear();
     disposeHostSliceAgent();
@@ -513,260 +541,223 @@ export class NiiEditorProvider implements vscode.CustomReadonlyEditorProvider {
     webviewPanel: vscode.WebviewPanel,
     _token: vscode.CancellationToken,
   ): Promise<void> {
-    const uri = document.uri;
-    // Any format the host can decode (npy/npz/nrrd/mha/mrc/mgh/...) is
-    // normalized into a NIfTI-shaped header and then flows through the same
-    // cache / stats / LOD / renderer pipeline as .nii.
-    const parsedFormat = findVolumeFormat(uri.fsPath || uri.path);
-    const isParsed = !!parsedFormat;
-    const pair = await resolveAnalyzePair(uri);
     const webview = webviewPanel.webview;
     const webviewId = String(this.webviewCounter++);
-
-    const abortController = new AbortController();
-    this.activeWebviews.set(webviewId, { panel: webviewPanel, abortController });
-
+    const images = new Map<
+      string,
+      { fileName: string; uri: vscode.Uri; controller: AbortController; signal: AbortSignal; version: string }
+    >();
+    let session: AbortController | undefined;
+    let disposed = false;
     webview.options = {
       enableScripts: true,
       localResourceRoots: [
         vscode.Uri.joinPath(this.context.extensionUri, 'dist'),
-        vscode.Uri.joinPath(uri, '.'),
-        ...(vscode.workspace.workspaceFolders?.map((f) => f.uri) ?? []),
+        vscode.Uri.joinPath(document.uri, '.'),
       ],
     };
-
-    const isRemote = uri.scheme !== 'file';
-    let fileUrl: string;
-    let entryId: string | null = null;
-
-    if (isParsed) {
-      // Host-parsed formats are decoded in the extension host and pushed as
-      // whole-volume voxel data (or served via the proxy in Remote-SSH slice
-      // mode), so no worker fetch is involved.
-      fileUrl = isRemote ? uri.toString() : webview.asWebviewUri(uri).toString();
-    } else if (isRemote) {
-      if (!this.proxy) {
-        this.proxy = new LocalFileProxy(this.volumeCache, (line) => this.logPerf(line));
-        await this.proxy.start();
-        this.context.subscriptions.push({ dispose: () => this.proxy?.stop() });
+    const releaseImage = (loadId: string) => {
+      const image = images.get(loadId);
+      if (!image) return;
+      image.controller.abort();
+      images.delete(loadId);
+      this.proxy?.releaseWebview(webviewId, loadId);
+      this.remoteHttpFallbacks.delete(loadId);
+      this.pendingFallbacks.delete(loadId);
+      const temps = this.parsedTempFiles.get(loadId);
+      this.parsedTempFiles.delete(loadId);
+      if (temps) void removeTempVolumes(temps);
+      if (![...images.values()].some((other) => other.uri.toString() === image.uri.toString())) {
+        this.volumeCache.releaseWebview(webviewId, image.uri.toString());
       }
-      fileUrl = this.proxy.registerFile(pair.headerUri, pair.separateImg ? pair.dataUri : undefined);
-      entryId = fileUrl.split('/').pop()!;
-    } else {
-      // Local file: direct webview URI + postMessage. Worker fetch of
-      // asWebviewUri URLs is unreliable across VS Code versions, so we
-      // keep the proven postMessage path (Float64→Float32 + zero-copy
-      // buffer + streaming gz load with 16MB highWaterMark).
-      fileUrl = webview.asWebviewUri(pair.dataUri).toString();
-    }
-
-    webview.html = buildViewerHtml(
-      webview,
-      this.context.extensionUri,
-      (this.context.extension.packageJSON as { version?: string }).version || 'unknown',
-    );
-
-    webviewPanel.onDidChangeViewState(() => {
-      if (webviewPanel.active) {
-        this.loadQueue.promote(webviewId);
-        this.volumeCache.setActive(uri.toString(), webviewId);
-      }
-    });
-
-    webviewPanel.onDidDispose(() => {
-      abortController.abort();
+    };
+    const release = () => {
+      if (!session) return;
+      session.abort();
       for (const [key, controller] of this.hostSliceCancels) {
-        if (key.startsWith(`${webviewId}:`)) {
+        if (key.startsWith(webviewId + ':')) {
           controller.abort();
           this.hostSliceCancels.delete(key);
         }
       }
+      for (const id of images.keys()) releaseImage(id);
+      if (this.wasmReadyPanels.delete(webviewId)) this.updateNativeStatus();
       this.loadQueue.cancel(webviewId);
-      for (const [key, fb] of this.remoteHttpFallbacks) {
-        if (fb.webview === webview) this.remoteHttpFallbacks.delete(key);
-      }
-      for (const [key, fb] of this.parsedRemoteFallbacks) {
-        if (fb.webview === webview) this.parsedRemoteFallbacks.delete(key);
-      }
-      this.volumeCache.setActive(uri.toString(), null);
+      this.proxy?.releaseWebview(webviewId);
+      this.volumeCache.releaseWebview(webviewId);
       this.activeWebviews.delete(webviewId);
-      const temps = this.parsedTempFiles.get(webviewId);
-      if (temps) {
-        this.parsedTempFiles.delete(webviewId);
-        void removeTempVolumes(temps);
+      this.updateCacheStatusBar();
+    };
+    webviewPanel.onDidChangeViewState(() => {
+      if (webviewPanel.active) {
+        this.loadQueue.promote(webviewId);
+        for (const image of images.values()) {
+          this.volumeCache.setActive(image.uri.toString(), webviewId);
+          const file = localFilePath(image.uri);
+          if (!file || !image.version) continue;
+          void fs.promises
+            .stat(file)
+            .then(
+              (stat) => [stat.mtimeMs, stat.ctimeMs, stat.size, stat.ino].join(':'),
+              () => null,
+            )
+            .then((version) => {
+              if (!image.signal.aborted && image.version && version !== image.version) {
+                image.version = '';
+                void vscode.window.showWarningMessage(
+                  'NiftiSpy: An open image changed on disk. Reopen the image to refresh it.',
+                );
+              }
+            });
+        }
       }
     });
+    webviewPanel.onDidDispose(() => {
+      disposed = true;
+      release();
+    });
+    // Every dispatch owns an immutable signal and id. A slow result from a
+    // closed/reloaded panel cannot update the next image in that panel.
+    const dispatch = async (uri: vscode.Uri, added: boolean, sessionSignal: AbortSignal) => {
+      if (sessionSignal.aborted) return;
+      const controller = new AbortController();
+      const signal = AbortSignal.any([sessionSignal, controller.signal]);
+      const loadId = this.newLoadId();
+      const fileName = path.basename(uri.fsPath || uri.path);
+      const target = Object.create(webview, {
+        postMessage: {
+          value: (message: Record<string, unknown>) =>
+            signal.aborted ? Promise.resolve(false) : webview.postMessage({ ...message, loadId }),
+        },
+      }) as vscode.Webview;
+      const config = vscode.workspace.getConfiguration('niftispy');
+      const policy = config.get<'off' | 'auto' | 'force'>('nativeAcceleration', 'auto');
+      this.updateNativeStatus();
+      const format = findVolumeFormat(uri.fsPath || uri.path);
+      const pair = await resolveAnalyzePair(uri);
+      const filePath = localFilePath(pair.dataUri);
+      const isRemote = !filePath;
+      const wan = isWanRemote();
+      const isGzip = !format && /\.gz$/i.test(pair.dataUri.path || filePath);
+      const fullVolumePolicy = config.get<string>('fullVolumePolicy', 'adaptive');
+      let fileSize = 0;
+      let validationToken = '';
+      try {
+        if (filePath) {
+          const stat = await fs.promises.stat(filePath);
+          fileSize = stat.size;
+          validationToken = [stat.mtimeMs, stat.ctimeMs, stat.size, stat.ino].join(':');
+        } else {
+          const stat = await vscode.workspace.fs.stat(pair.dataUri);
+          fileSize = Number(stat.size);
+          if (stat.mtime) validationToken = [stat.mtime, stat.size].join(':');
+        }
+      } catch {
+        // Unverified reads cannot reuse data from a previous open.
+      }
+      if (signal.aborted) return;
+      images.set(loadId, { fileName, uri, signal, controller, version: pair.separateImg ? '' : validationToken });
+      const defer =
+        isRemote ||
+        (wan && (fullVolumePolicy === 'manual' || pair.separateImg || shouldUseSliceMode(fileSize, undefined, isGzip)));
+      await target.postMessage({
+        type: added ? 'newImage' : 'config',
+        enableLOD: config.get('enableLOD', true),
+        defaultColormap: config.get('defaultColormap', 'gray'),
+        previewMode: config.get('previewMode', 'binary'),
+        renderBackend: config.get('renderBackend', 'canvas'),
+        fullVolumePolicy,
+        nativeAcceleration: policy,
+        isRemote,
+        isRemoteSsh: wan || isRemote,
+        deferFullVolume: defer,
+        skipHttpFallback: !!format || isRemote || wan,
+        hostParsed: !!format,
+        fileUrl: isRemote || wan ? 'niftispy://host/pending/' + loadId : webview.asWebviewUri(pair.dataUri).toString(),
+        fileName,
+        isGzip,
+        webviewId,
+        fileSize,
+        validationToken: pair.separateImg ? loadId : validationToken,
+      });
+      if (signal.aborted) return;
+      try {
+        if (format) {
+          await this.loadParsedVolume(target, webviewId, loadId, uri, signal, format, fileSize, validationToken);
+        } else if (isAnalyzeHeaderPath(uri.fsPath || uri.path) && !pair.separateImg) {
+          throw new Error('Matching .img file not found next to the .hdr file.');
+        } else if (isRemote) {
+          await this.loader.tryRemoteSshHttpLoad(
+            target,
+            webviewId,
+            loadId,
+            uri,
+            uri.path,
+            fileSize,
+            validationToken,
+            signal,
+          );
+        } else {
+          await this.loader.startLocalLoad(target, webviewId, loadId, uri, signal, fileSize, validationToken, pair);
+        }
+      } catch (err) {
+        if (!signal.aborted) await target.postMessage({ type: 'loadError', message: errorMessage(err) });
+      }
+    };
 
     webview.onDidReceiveMessage(async (msg) => {
+      if (disposed) return;
       if (msg.type === 'ready') {
-        // A ready event starts a fresh dispatch (including webview reloads),
-        // so it needs its own fallback identity.
-        const loadId = this.newLoadId();
-        const config = vscode.workspace.getConfiguration('niftispy');
-
-        // Update native acceleration status bar
-        const native = getNativeBindings();
-        if (!this.nativeStatusBarItem) {
-          this.nativeStatusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 98);
-        }
-        if (native) {
-          this.nativeStatusBarItem.text = '$(bolt) NiftiSpy: Native+WASM';
-          this.nativeStatusBarItem.color = new vscode.ThemeColor('statusBar.foreground');
-          this.nativeStatusBarItem.show();
-        } else {
-          this.nativeStatusBarItem.text = '$(code) NiftiSpy: WASM+JS';
-          this.nativeStatusBarItem.color = new vscode.ThemeColor('notificationsWarningIcon.foreground');
-          this.nativeStatusBarItem.show();
-          if (!this.nativeFallbackWarned) {
-            this.nativeFallbackWarned = true;
-            vscode.window.showInformationMessage(
-              'NiftiSpy: Native acceleration unavailable, using WASM SIMD + JavaScript fallback.',
-            );
-          }
-        }
-
-        // Compute validation token and file size for cache invalidation
-        let fileSize = 0;
-        let validationToken = '';
-        try {
-          if (!isRemote && pair.dataUri.fsPath) {
-            const stat = await fs.promises.stat(pair.dataUri.fsPath);
-            fileSize = stat.size;
-            validationToken = `${stat.mtimeMs}:${stat.ctimeMs}:${stat.size}:${stat.ino}`;
-          } else if (isRemote) {
-            try {
-              const stat = await vscode.workspace.fs.stat(pair.dataUri);
-              fileSize = Number(stat.size);
-              validationToken = `${stat.mtime}:${stat.size}`;
-            } catch {
-              /* remote stat optional */
-            }
-          }
-        } catch {
-          // stat may fail for remote URIs; validationToken stays empty
-        }
-
-        webview.postMessage({
-          type: 'config',
-          enableLOD: config.get('enableLOD', true),
-          defaultColormap: config.get('defaultColormap', 'gray'),
-          previewMode: config.get('previewMode', 'binary'),
-          renderBackend: config.get('renderBackend', 'canvas'),
-          fullVolumePolicy: config.get('fullVolumePolicy', 'adaptive'),
-          nativeAcceleration: config.get('nativeAcceleration', 'auto'),
-          isRemote,
-          // Remote-SSH (not WSL/Dev Container): startLocalLoad will try
-          // port-forwarded HTTP, then either on-demand slices (large files)
-          // or a full fetch (small files). The webview skips the HTTP-preview
-          // fallback timer while that message is in flight.
-          isRemoteSsh: !isParsed && !isRemote && isWanRemote(),
-          deferFullVolume: isParsed
-            ? false
-            : isRemote || shouldUseSliceMode(fileSize, undefined, /\.nii\.gz$/i.test(uri.fsPath || uri.path)),
-          skipHttpFallback: isParsed,
-          hostParsed: isParsed,
-          fileUrl,
-          directUrl: isRemote && !isParsed ? pair.dataUri.toString() : '',
-          fileName: path.basename(uri.fsPath ?? uri.toString()),
-          webviewId,
-          loadId,
-          fileSize,
-          validationToken,
-        });
-
-        if (parsedFormat) {
-          await this.loadParsedVolume(
-            webview,
-            webviewId,
-            loadId,
-            uri,
-            abortController.signal,
-            parsedFormat,
-            fileSize,
-            validationToken,
-          );
-          return;
-        }
-
-        if (isAnalyzeHeaderPath(uri.fsPath || uri.path) && !pair.separateImg) {
-          vscode.window.showWarningMessage('NiftiSpy: no matching .img next to this .hdr — voxel data was not found.');
-        }
-
-        if (isRemote && entryId) {
-          this.loader.startPreviewLoad(entryId, webview, webviewId, loadId, uri, abortController.signal);
-        } else if (!isRemote) {
-          this.loader.startLocalLoad(
-            webview,
-            webviewId,
-            loadId,
-            uri,
-            abortController.signal,
-            fileSize,
-            validationToken,
-            pair,
-          );
-        }
+        release();
+        session = new AbortController();
+        this.activeWebviews.set(webviewId, { panel: webviewPanel, abortController: session });
+        await dispatch(document.uri, false, session.signal);
+      } else if (!session || session.signal.aborted) return;
+      else if (msg.type === 'releaseImage') {
+        releaseImage(String(msg.loadId || ''));
+      } else if (msg.type === 'wasmReady') {
+        this.wasmReadyPanels.add(webviewId);
+        this.updateNativeStatus();
       } else if (msg.type === 'remoteHttpFallback') {
-        // Host-parsed volume: the forwarded proxy URL is unreachable, so read
-        // the file in the host and push it through the normal cachedVolume path.
-        // The loadId keeps concurrent images in one webview independent.
-        const fallbackId = String(msg.loadId || msg.webviewId || '');
-        const parsedFb = this.parsedRemoteFallbacks.get(fallbackId);
-        if (parsedFb) {
-          this.parsedRemoteFallbacks.delete(fallbackId);
-          this.logPerf(`[parsed] webview fetch failed (${String(msg.reason || 'unknown')}) — reading in host`);
-          try {
-            const { parsed, tempFiles } = await this.parseVolumeUri(parsedFb.uri, parsedFb.format, true);
-            if (tempFiles.length) this.trackParsedTemps(msg.webviewId, tempFiles);
-            if (parsed.rawData && !parsedFb.signal.aborted) {
-              this.publishParsedVolume(
-                parsedFb.webview,
-                parsedFb.uri.toString(),
-                parsed.header,
-                parsed.rawData,
-                parsedFb.signal,
-              );
-            }
-          } catch (err) {
-            if (parsedFb.signal.aborted) return;
-            const message = errorMessage(err);
-            parsedFb.webview.postMessage({ type: 'loadError', message });
-            vscode.window.showErrorMessage(
-              `NiftiSpy: cannot open ${path.basename(parsedFb.uri.fsPath || parsedFb.uri.path)} — ${message}`,
-            );
-          }
-          return;
-        }
-        // The webview could not fetch the port-forwarded proxy URL
-        // (forwarding blocked / CSP / tunnel hiccup). Resume the legacy
-        // chunked postMessage transfer from the stashed context.
-        const fb = this.remoteHttpFallbacks.get(fallbackId);
-        this.remoteHttpFallbacks.delete(fallbackId);
-        if (!fb || fb.signal.aborted) {
-          // No stashed context: this webview was created by an earlier
-          // extension host (now restarted) or the dispatch already fell back.
-          // Silently returning left the spinner up forever, so log it and tell
-          // the webview to stop pretending it is loading.
-          this.logPerf(
-            `[remote-ssh-http] fallback requested (${String(msg.reason || 'unknown')}) but no active context for load ${fallbackId} — reopening the file is required`,
-          );
-          void webview.postMessage({
+        const loadId = String(msg.loadId || '');
+        const fb = this.remoteHttpFallbacks.get(loadId);
+        if (!fb || fb.signal !== images.get(loadId)?.signal || fb.signal.aborted) {
+          await webview.postMessage({
             type: 'loadError',
-            message: 'The remote connection was interrupted. Close and reopen the file to retry.',
+            loadId,
+            message: 'The remote connection was interrupted. Reopen the file to retry.',
           });
           return;
         }
-        this.logPerf(
-          `[remote-ssh-http] webview fetch failed (${String(msg.reason || 'unknown')}), falling back to chunked transfer`,
-        );
-        await this.loader.remoteSshChunkedLoad(
-          fb.webview,
-          fb.fsPath,
-          fb.fileSize,
-          fb.validationToken,
-          fb.signal,
-          fb.isGzip,
-        );
+        if (this.pendingFallbacks.has(loadId)) return;
+        this.pendingFallbacks.add(loadId);
+        try {
+          if (fb.entryId) {
+            // Use the exact parsed snapshot that provided the preview, even
+            // for a detached payload or an in-memory virtual file system.
+            const entry = this.proxy?.getEntry(fb.entryId);
+            if (!entry || entry.webviewId !== webviewId) throw new Error('Reopen the image to resume.');
+            await this.proxy!.validateEntrySource(entry);
+            const { rawData, header } = await this.proxy!.loadFileData(entry, fb.signal);
+            if (!header) throw new Error('Cannot decode the remote volume.');
+            if (!fb.signal.aborted)
+              this.publishParsedVolume(fb.webview, entry.uri.toString(), { ...header }, rawData, fb.signal);
+          } else {
+            await this.loader.remoteSshChunkedLoad(
+              fb.webview,
+              fb.fsPath,
+              fb.fileSize,
+              fb.validationToken,
+              fb.signal,
+              fb.isGzip,
+              loadId,
+            );
+          }
+        } catch (err) {
+          if (!fb.signal.aborted) await fb.webview.postMessage({ type: 'loadError', message: errorMessage(err) });
+        } finally {
+          this.pendingFallbacks.delete(loadId);
+        }
       } else if (msg.type === 'webviewLog') {
         // Webview/worker stage trace. Only reachable from the perf channel, so
         // a stalled fast-path load can be diagnosed after the fact.
@@ -779,139 +770,42 @@ export class NiiEditorProvider implements vscode.CustomReadonlyEditorProvider {
         // dead until the forwarded URL finally answered.
         await this.handleHostSliceRequest(msg, webview, webviewId);
       } else if (msg.type === 'sliceCancel') {
-        this.cancelHostSlice(String(msg.webviewId || webviewId), Number(msg.requestId) || 0);
+        this.cancelHostSlice(webviewId, Number(msg.requestId) || 0);
       } else if (msg.type === 'perfReport') {
         this.handlePerfReport(msg);
       } else if (msg.type === 'selectImage') {
+        const signal = session.signal;
         const files = await vscode.window.showOpenDialog({
           canSelectMany: false,
-          filters: {
-            Volumes: ['nii', 'nii.gz', 'hdr', 'img', ...VOLUME_EXTENSIONS.map((ext) => ext.slice(1))],
-          },
+          filters: { Volumes: ['nii', 'nii.gz', 'hdr', 'img', ...VOLUME_EXTENSIONS.map((ext) => ext.slice(1))] },
           title: 'Select Image File',
         });
-        if (files && files.length > 0) {
-          const imgUri = files[0];
-          const imgPair = await resolveAnalyzePair(imgUri);
-          const imgIsRemote = imgUri.scheme !== 'file';
-          const imgFileName = path.basename(imgUri.fsPath ?? imgUri.toString());
-          const imgIsGzip = (imgPair.dataUri.fsPath || imgUri.fsPath)?.endsWith('.gz') ?? false;
-          const imgWebviewId = msg.webviewId || webviewId;
-          const imgFormat = findVolumeFormat(imgUri.fsPath || imgUri.path);
-          const imgLoadId = this.newLoadId();
-
-          if (imgFormat) {
-            // Add Image must carry the same size/token as a fresh open, or the
-            // slice-mode decision and IndexedDB cache key are both lost.
-            let imgFileSize = 0;
-            let imgValidationToken = '';
-            try {
-              if (imgIsRemote) {
-                const st = await vscode.workspace.fs.stat(imgUri);
-                imgFileSize = Number(st.size);
-                imgValidationToken = `${st.mtime}:${st.size}`;
-              } else if (imgUri.fsPath) {
-                const st = await fs.promises.stat(imgUri.fsPath);
-                imgFileSize = st.size;
-                imgValidationToken = `${st.mtimeMs}:${st.ctimeMs}:${st.size}:${st.ino}`;
-              }
-            } catch {
-              // size/token are optional; parsing still works
-            }
-            webview.postMessage({
-              type: 'newImage',
-              fileUrl: imgIsRemote ? imgUri.toString() : webview.asWebviewUri(imgUri).toString(),
-              fileName: imgFileName,
-              isGzip: false,
-              isRemote: imgIsRemote,
-              hostParsed: true,
-              webviewId: imgWebviewId,
-              loadId: imgLoadId,
-            });
-            await this.loadParsedVolume(
-              webview,
-              imgWebviewId,
-              imgLoadId,
-              imgUri,
-              new AbortController().signal,
-              imgFormat,
-              imgFileSize,
-              imgValidationToken,
-            );
-            return;
-          }
-
-          if (imgIsRemote) {
-            if (!this.proxy) {
-              this.proxy = new LocalFileProxy(this.volumeCache, (line) => this.logPerf(line));
-              await this.proxy.start();
-              this.context.subscriptions.push({ dispose: () => this.proxy?.stop() });
-            }
-            const imgUrl = this.proxy.registerFile(
-              imgPair.headerUri,
-              imgPair.separateImg ? imgPair.dataUri : undefined,
-            );
-            const entryId = imgUrl.split('/').pop()!;
-            webview.postMessage({
-              type: 'newImage',
-              fileUrl: imgUrl,
-              directUrl: imgPair.dataUri.toString(),
-              fileName: imgFileName,
-              isGzip: imgIsGzip,
-              isRemote: true,
-              webviewId: imgWebviewId,
-              loadId: imgLoadId,
-            });
-            this.loader.startPreviewLoad(
-              entryId,
-              webview,
-              imgWebviewId,
-              imgLoadId,
-              imgUri,
-              new AbortController().signal,
-            );
-          } else {
-            // Local file: direct webview URI + postMessage (same as initial open).
-            const imgUrl = webview.asWebviewUri(imgPair.dataUri).toString();
-            // stat for size-aware dispatch + cache validation (mirrors initial open).
-            let imgFileSize = 0;
-            let imgValidationToken = '';
-            try {
-              if (imgPair.dataUri.fsPath) {
-                const st = await fs.promises.stat(imgPair.dataUri.fsPath);
-                imgFileSize = st.size;
-                imgValidationToken = `${st.mtimeMs}:${st.size}`;
-              }
-            } catch {
-              // stat may fail for unusual URIs; dispatch falls back to streaming
-            }
-            webview.postMessage({
-              type: 'newImage',
-              fileUrl: imgUrl,
-              fileName: imgFileName,
-              isGzip: imgIsGzip,
-              isRemote: false,
-              webviewId: imgWebviewId,
-              loadId: imgLoadId,
-            });
-            this.loader.startLocalLoad(
-              webview,
-              imgWebviewId,
-              imgLoadId,
-              imgUri,
-              new AbortController().signal,
-              imgFileSize,
-              imgValidationToken,
-              imgPair,
-            );
-          }
-        }
+        if (files?.length) await dispatch(files[0], true, signal);
       } else if (msg.type === 'exportSlice') {
         const { axis, sliceIndex, data } = msg;
-        const baseName = path.basename(uri.fsPath ?? uri.toString()).replace(/\.nii(\.gz)?$/, '');
-        const defaultName = `${baseName}_${axis}_${sliceIndex}.png`;
+        if (
+          !['axial', 'coronal', 'sagittal', 'mip'].includes(axis) ||
+          !Number.isSafeInteger(sliceIndex) ||
+          sliceIndex < 0
+        )
+          return;
+        const name =
+          images.get(String(msg.loadId || ''))?.fileName ||
+          msg.fileName ||
+          path.basename(document.uri.fsPath || document.uri.path);
+        const safeName = Array.from(String(name), (char) => (char.charCodeAt(0) < 32 ? '_' : char)).join('');
+        const baseName =
+          path.win32
+            .basename(safeName)
+            .replace(/(\.nii\.gz|\.[^.]*)$/i, '')
+            .replace(/[<>:"/\\|?*]/g, '_')
+            .replace(/^\.+/, '')
+            .slice(0, 128) || 'image';
+        const time = Number.isSafeInteger(msg.timeIdx) && msg.timeIdx > 0 ? '_t' + msg.timeIdx : '';
+        const defaultName =
+          (axis === 'mip' ? baseName + '_mip' : [baseName, axis, sliceIndex].join('_')) + time + '.png';
         const saveUri = await vscode.window.showSaveDialog({
-          defaultUri: vscode.Uri.file(defaultName),
+          defaultUri: vscode.Uri.joinPath(document.uri, '..', defaultName),
           filters: { 'PNG Images': ['png'] },
           title: 'Export Slice as PNG',
         });
@@ -947,6 +841,7 @@ export class NiiEditorProvider implements vscode.CustomReadonlyEditorProvider {
             if (!picked || picked.length === 0) {
               webview.postMessage({
                 type: 'regStatus',
+                requestId: msg.requestId,
                 mode: msg.mode,
                 ok: false,
                 cancelled: true,
@@ -965,6 +860,7 @@ export class NiiEditorProvider implements vscode.CustomReadonlyEditorProvider {
           // a standalone ArrayBuffer of exact payload size.
           webview.postMessage({
             type: 'templateData',
+            requestId: msg.requestId,
             mode: msg.mode,
             name: path.basename(tplPath),
             bytes,
@@ -972,6 +868,7 @@ export class NiiEditorProvider implements vscode.CustomReadonlyEditorProvider {
         } catch (err) {
           webview.postMessage({
             type: 'regStatus',
+            requestId: msg.requestId,
             mode: msg.mode,
             ok: false,
             message: `Template load failed: ${errorMessage(err)}`,
@@ -979,10 +876,11 @@ export class NiiEditorProvider implements vscode.CustomReadonlyEditorProvider {
         }
       }
     });
-  }
-
-  private parseNiiHeaderFromBuffer(buf: Uint8Array, separateImg = false): NiiHeader | null {
-    return parseNiiHeaderQuick(buf, { separateImg });
+    webview.html = buildViewerHtml(
+      webview,
+      this.context.extensionUri,
+      (this.context.extension.packageJSON as { version?: string }).version || 'unknown',
+    );
   }
 
   private async loadParsedVolume(
@@ -996,7 +894,7 @@ export class NiiEditorProvider implements vscode.CustomReadonlyEditorProvider {
     validationToken: string,
   ): Promise<void> {
     const uriKey = uri.toString();
-    const isRemote = uri.scheme !== 'file';
+    const isRemote = !localFilePath(uri) || isWanRemote();
 
     if (fileSize <= 0) {
       try {
@@ -1008,9 +906,8 @@ export class NiiEditorProvider implements vscode.CustomReadonlyEditorProvider {
       }
     }
 
-    const cached = this.volumeCache.get(uriKey);
-    const wantsSlices = isRemote && isWanRemote() && shouldUseSliceMode(fileSize);
-    if (cached && !wantsSlices) {
+    const cached = this.volumeCache.get(uriKey, validationToken);
+    if (cached && !isRemote) {
       this.volumeCache.setActive(uriKey, webviewId);
       webview.postMessage({
         type: 'cachedVolume',
@@ -1035,7 +932,6 @@ export class NiiEditorProvider implements vscode.CustomReadonlyEditorProvider {
     this.volumeCache.setActive(uriKey, webviewId);
 
     if (isRemote) {
-      this.parsedRemoteFallbacks.set(loadId, { webview, uri, format, signal });
       const dispatched = await this.startParsedRemoteLoad(
         webview,
         webviewId,
@@ -1047,15 +943,21 @@ export class NiiEditorProvider implements vscode.CustomReadonlyEditorProvider {
         signal,
       );
       if (dispatched) return;
-      this.parsedRemoteFallbacks.delete(loadId);
     }
 
     try {
       const { parsed, tempFiles } = await this.parseVolumeUri(uri, format, true);
-      if (tempFiles.length) this.trackParsedTemps(webviewId, tempFiles);
+      if (tempFiles.length) this.trackParsedTemps(loadId, tempFiles, signal);
       if (signal.aborted) return;
       if (!parsed.rawData) throw new Error('parser produced no voxel data');
-      this.publishParsedVolume(webview, uriKey, parsed.header, parsed.rawData, signal);
+      this.publishParsedVolume(
+        webview,
+        uriKey,
+        parsed.header,
+        parsed.rawData,
+        signal,
+        parsed.detached ? '' : validationToken,
+      );
     } catch (err) {
       if (signal.aborted) return;
       const message = errorMessage(err);
@@ -1080,31 +982,30 @@ export class NiiEditorProvider implements vscode.CustomReadonlyEditorProvider {
     validationToken: string,
     signal: AbortSignal,
   ): Promise<boolean> {
+    const manual =
+      vscode.workspace.getConfiguration('niftispy').get<string>('fullVolumePolicy', 'adaptive') === 'manual';
+    let entryId = '';
     try {
       const { parsed, tempFiles } = await this.parseVolumeUri(uri, format, false);
-      if (tempFiles.length) this.trackParsedTemps(webviewId, tempFiles);
+      this.trackParsedTemps(loadId, tempFiles, signal);
       if (signal.aborted) return true;
-
       if (!parsed.dataPath) {
-        // ASCII NRRD has no random-access layout; publish from memory.
-        if (parsed.rawData) {
-          this.publishParsedVolume(webview, uri.toString(), parsed.header, parsed.rawData, signal);
-          return true;
-        }
-        return false;
+        if (!parsed.rawData) throw new Error('No voxels returned by image parser');
+        parsed.dataPath = await writeTempVolume(parsed.rawData);
+        this.trackParsedTemps(loadId, [parsed.dataPath], signal);
+        if (signal.aborted) return true;
       }
 
-      if (!this.proxy) {
-        this.proxy = new LocalFileProxy(this.volumeCache, (line) => this.logPerf(line));
-        await this.proxy.start();
-        this.context.subscriptions.push({ dispose: () => this.proxy?.stop() });
-      }
-
+      this.proxy ??= new LocalFileProxy(this.volumeCache, (line) => this.logPerf(line));
+      const proxy = this.proxy;
+      await proxy.start();
+      if (signal.aborted) return true;
       const dataUri = vscode.Uri.file(parsed.dataPath);
-      const proxyUrl = this.proxy.registerFile(dataUri, undefined, parsed.header);
-      const entryId = proxyUrl.split('/').pop()!;
-      // Port-forward the proxy so the local webview can reach the remote disk.
-      const external = await vscode.env.asExternalUri(vscode.Uri.parse(proxyUrl));
+      const proxyUrl = proxy.registerFile(dataUri, undefined, parsed.header, webviewId, loadId);
+      entryId = proxyUrl.split('/').pop()!;
+      const external = await forwardProxyUrl(proxyUrl, entryId, signal);
+      if (signal.aborted) return true;
+      if (parsed.detached || !validationToken) validationToken = loadId;
 
       let dataSize = fileSize;
       try {
@@ -1113,15 +1014,25 @@ export class NiiEditorProvider implements vscode.CustomReadonlyEditorProvider {
         // keep the header-file size
       }
 
+      if (signal.aborted) return true;
       const fileName = path.basename(uri.fsPath || uri.path);
-      const sliceMode = isWanRemote() && shouldUseSliceMode(dataSize);
+      const sliceMode = manual || external.hostOnly || shouldUseSliceMode(dataSize);
+      this.remoteHttpFallbacks.set(loadId, {
+        webview,
+        signal,
+        entryId,
+        fileSize: dataSize,
+        validationToken,
+        fsPath: parsed.dataPath,
+        isGzip: false,
+      });
 
       if (sliceMode) {
         let preview: Awaited<ReturnType<LocalFileProxy['extractPreviewForWebview']>> = null;
         try {
           preview = await this.proxy.extractPreviewForWebview(entryId, signal);
-        } catch (err) {
-          this.logPerf(`[remote-ssh-slice] parsed preview failed (${String(err)}) — dispatching header only`);
+        } catch {
+          this.logPerf('[remote-ssh-slice] parsed preview failed, dispatching header only');
         }
         if (signal.aborted) return true;
         const header = preview?.header || parsed.header;
@@ -1135,10 +1046,10 @@ export class NiiEditorProvider implements vscode.CustomReadonlyEditorProvider {
             ).catch(() => null)
           : null;
         if (signal.aborted) return true;
-        return webview.postMessage({
+        await webview.postMessage({
           type: 'remoteSliceMode',
-          sourceIdentity: `${os.hostname()}|${uri.toString()}`,
-          url: external.toString(),
+          sourceIdentity: remoteIdentity(uri),
+          ...external,
           fileName,
           webviewId,
           loadId,
@@ -1169,12 +1080,13 @@ export class NiiEditorProvider implements vscode.CustomReadonlyEditorProvider {
           partialPreview: true,
           perfExtTiming: { isRemoteSSH: true, path: 'remote-parsed-slice' },
         });
+        return true;
       }
 
-      return webview.postMessage({
+      await webview.postMessage({
         type: 'remoteSshHttp',
-        sourceIdentity: `${os.hostname()}|${uri.toString()}`,
-        url: external.toString(),
+        sourceIdentity: remoteIdentity(uri),
+        ...external,
         fileName,
         webviewId,
         loadId,
@@ -1185,8 +1097,13 @@ export class NiiEditorProvider implements vscode.CustomReadonlyEditorProvider {
         header: parsed.header,
         perfExtTiming: { isRemoteSSH: isWanRemote(), path: 'remote-parsed-http' },
       });
+      return true;
     } catch (err) {
-      this.logPerf(`[parsed] remote dispatch failed (${String(err)}) — reading in host`);
+      if (entryId) this.proxy?.unregisterFile(entryId);
+      this.remoteHttpFallbacks.delete(loadId);
+      if (signal.aborted) return true;
+      if (manual) throw err;
+      this.logPerf('[parsed] remote dispatch failed, reading in host');
       return false;
     }
   }
@@ -1204,7 +1121,8 @@ export class NiiEditorProvider implements vscode.CustomReadonlyEditorProvider {
     // file:// and vscode-remote:// paths both exist on the extension host.
     if (fsPath && (uri.scheme === 'file' || uri.scheme.startsWith('vscode-remote'))) {
       try {
-        return { parsed: await format.parse(fsPath, { memory }), tempFiles: [] };
+        const parsed = await format.parse(fsPath, { memory });
+        return { parsed, tempFiles: parsed.tempFiles || [] };
       } catch (err) {
         if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
       }
@@ -1222,10 +1140,15 @@ export class NiiEditorProvider implements vscode.CustomReadonlyEditorProvider {
     }
   }
 
-  private trackParsedTemps(webviewId: string, files: string[]): void {
-    const existing = this.parsedTempFiles.get(webviewId);
+  private trackParsedTemps(loadId: string, files: string[], signal: AbortSignal): void {
+    if (!files.length) return;
+    if (signal.aborted) {
+      void removeTempVolumes(files);
+      return;
+    }
+    const existing = this.parsedTempFiles.get(loadId);
     if (existing) existing.push(...files);
-    else this.parsedTempFiles.set(webviewId, [...files]);
+    else this.parsedTempFiles.set(loadId, [...files]);
   }
 
   private publishParsedVolume(
@@ -1233,15 +1156,22 @@ export class NiiEditorProvider implements vscode.CustomReadonlyEditorProvider {
     uriKey: string,
     header: NiiHeader,
     rawData: Uint8Array,
-    _signal: AbortSignal,
+    signal: AbortSignal,
+    sourceVersion = '',
   ): void {
+    if (signal.aborted) return;
     const slope = header.scl_slope || 1;
-    const inter = header.scl_inter || 0;
+    const inter = header.scl_slope ? header.scl_inter || 0 : 0;
 
     // Publish every timepoint so header.nt always matches the bytes on the
-    // wire. Alignment and Float64 downcast are handled in one place.
+    // wire. Keep Float64 precision and normalize byte order before sending.
     const prepared = prepareParsedPayload(header, rawData);
-    const payload = prepared.payload;
+    // A pooled parser buffer can contain unrelated file data outside this
+    // view. postMessage clones the whole ArrayBuffer, including unused bytes.
+    const payload =
+      rawData.byteOffset || rawData.byteLength !== rawData.buffer.byteLength
+        ? new Uint8Array(prepared.payload)
+        : prepared.payload;
     const outBytes = prepared.voxelBytes;
     let min: number;
     let max: number;
@@ -1253,17 +1183,20 @@ export class NiiEditorProvider implements vscode.CustomReadonlyEditorProvider {
       min = stats.min;
       max = stats.max;
     }
-    const voxelOnly = payload.subarray(header.voxOffset, header.voxOffset + outBytes);
+    const voxelOnly = payload;
 
-    this.volumeCache.set(uriKey, {
-      header,
-      voxelData: voxelOnly,
-      min,
-      max,
-      slope,
-      inter,
-    });
-    this.updateCacheStatusBar();
+    if (sourceVersion) {
+      this.volumeCache.set(uriKey, {
+        sourceVersion,
+        header,
+        voxelData: voxelOnly,
+        min,
+        max,
+        slope,
+        inter,
+      });
+      this.updateCacheStatusBar();
+    }
 
     webview.postMessage({
       type: 'cachedVolume',

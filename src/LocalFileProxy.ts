@@ -2,22 +2,19 @@ import * as http from 'http';
 import * as fs from 'fs';
 import { randomBytes } from 'crypto';
 import * as vscode from 'vscode';
-import { VolumeCache } from './VolumeCache';
+import type { VolumeCache } from './VolumeCache';
+import { isMaterializedCachePath } from './formats/header';
+import { volumeLayout } from './nifti/voxelData';
 import { parseNiiHeaderQuick, type NiiHeader } from './nifti/headerParser';
 import { errorMessage, isAbortError } from './errors';
-import {
-  extractAxialSliceFromRange,
-  extractCoronalSliceFromRange,
-  extractSagittalSliceFromRange,
-  extractPreviewSlices,
-} from './nifti/sliceExtractor';
+import { extractAxialSliceFromRange, extractLocalSlice, extractPreviewSlices } from './nifti/sliceExtractor';
 import { computeSliceMinMax } from './nifti/previewEncoder';
-import { readLocalFilePartial, readHttpPartial } from './io/fileReader';
+import { readLocalFilePartial, readHttpPartial, waitForRead } from './io/fileReader';
 import { compressResponse, gunzipAsync, streamingGunzipPreview, streamingHttpGunzipPreview } from './io/compression';
 import { GzipIndex } from './io/gzipIndex';
 import { GzipScanSession, type GzipOrthoPreview } from './io/gzipScan';
 import { isWanRemote } from './remoteEnv';
-import type { FileEntry } from './proxy/types';
+import { localFilePath, type FileEntry } from './proxy/types';
 import { handleFile, getHttpRemoteSize, downloadHttpFileInChunks, type HttpStreamContext } from './proxy/httpStream';
 import { handleSlice, handleLOD, type SliceHost } from './proxy/slice';
 import { handlePreviewVolume, type PreviewHost } from './proxy/preview';
@@ -29,6 +26,11 @@ import {
   type LocalPreviewHost,
 } from './proxy/localPreview';
 
+function sourceVersion(uri: vscode.Uri, st: fs.Stats): string {
+  // Shared materializations are immutable. An LRU hit updates their mtime.
+  return [st.dev, st.ino, st.size, ...(isMaterializedCachePath(uri.fsPath) ? [] : [st.mtimeMs, st.ctimeMs])].join(':');
+}
+
 interface ConnectionStats {
   protocol: 'h2' | 'http/1.1';
   activeStreams: number;
@@ -38,7 +40,7 @@ interface ConnectionStats {
 
 interface PrioritizedRequest {
   priority: number;
-  preemptible?: boolean;
+  cancelBackground?: () => void;
   execute: () => Promise<void>;
 }
 
@@ -65,7 +67,6 @@ export class LocalFileProxy {
    */
   private readonly token = randomBytes(18).toString('base64url');
   private cleanupInterval: NodeJS.Timeout | null = null;
-  private volumeCache: VolumeCache | null;
   private stats: ConnectionStats = { protocol: 'http/1.1', activeStreams: 0, totalRequests: 0, pushedSlices: 0 };
   private recentSliceRequests = new Map<string, number>(); // key -> timestamp
   private priorityQueue: PrioritizedRequest[] = [];
@@ -80,7 +81,7 @@ export class LocalFileProxy {
   private readonly localPreviewHost: LocalPreviewHost;
 
   constructor(
-    volumeCache?: VolumeCache,
+    _volumeCache?: VolumeCache,
     /**
      * Optional per-request trace sink (route + status + latency). The webview
      * lives on another machine in Remote-SSH, so the only way to tell whether
@@ -88,7 +89,6 @@ export class LocalFileProxy {
      */
     private readonly accessLog?: (line: string) => void,
   ) {
-    this.volumeCache = volumeCache || null;
     this.sliceHost = {
       headerPath: (entry) => this.headerPath(entry),
       dataPath: (entry) => this.dataPath(entry),
@@ -100,7 +100,6 @@ export class LocalFileProxy {
       ensureGzipScan: (entry) => this.ensureGzipScan(entry),
       parseEntryHeader: (entry, bytes) => this.parseEntryHeader(entry, bytes),
       loadFileData: (entry, signal) => this.loadFileData(entry, signal),
-      volumeCache: this.volumeCache,
     };
     this.localPreviewHost = {
       headerPath: (entry) => this.headerPath(entry),
@@ -111,7 +110,21 @@ export class LocalFileProxy {
     };
   }
 
+  private starting?: Promise<void>;
+  private stopped = false;
+
   async start(): Promise<void> {
+    if (this.server) return;
+    if (!this.starting) {
+      this.stopped = false;
+      this.starting = this.listen().finally(() => {
+        this.starting = undefined;
+      });
+    }
+    return this.starting;
+  }
+
+  private async listen(): Promise<void> {
     const maxRetries = 3;
     const configuredPort = vscode.workspace.getConfiguration('niftispy').get<number>('proxyPort', 0);
     let tryPort = configuredPort;
@@ -144,6 +157,10 @@ export class LocalFileProxy {
           });
         });
 
+        if (this.stopped) {
+          server.close();
+          throw new DOMException('Proxy stopped', 'AbortError');
+        }
         this.server = server;
         const addr = this.server.address() as { port: number };
         this.port = addr.port;
@@ -171,10 +188,17 @@ export class LocalFileProxy {
     this.cleanupInterval = setInterval(() => {
       const now = Date.now();
       for (const [, entry] of this.files.entries()) {
-        if (entry.dataCache && entry.lastAccess && now - entry.lastAccess > 120000) {
+        if (!entry.responses?.size && entry.lastAccess && now - entry.lastAccess > 120000) {
           entry.dataCache = undefined;
           entry.previewBinaryCache = undefined;
-          entry.headerCache = undefined;
+          entry.headerCache = entry.hostHeader;
+          if (entry.gzipScan?.isComplete) {
+            // A warm unpacked file can serve slices directly. The preview and
+            // checkpoints can be reconstructed on demand after a long idle.
+            entry.gzipScan = undefined;
+            entry.gzipController = undefined;
+            entry.gzipIndex = undefined;
+          }
           entry.sliceCache?.clear();
           entry.lodCache?.clear();
         } else if (entry.sliceCache) {
@@ -183,8 +207,7 @@ export class LocalFileProxy {
           }
         }
       }
-      this.volumeCache?.cleanup();
-      this.volumeCache?.evictIfNeeded();
+
       // Prune stale recent slice request tracking
       for (const [key, ts] of this.recentSliceRequests.entries()) {
         if (now - ts > 30000) this.recentSliceRequests.delete(key);
@@ -192,30 +215,78 @@ export class LocalFileProxy {
     }, 30000);
   }
 
+  private resetEntry(entry: FileEntry): void {
+    entry.pendingLoad?.controller.abort();
+    entry.pendingLoad = undefined;
+    entry.gzipController?.abort();
+    entry.gzipController = undefined;
+    entry.gzipScan = undefined;
+    entry.gzipIndex = undefined;
+    entry.unpackPath = undefined;
+    entry.dataCache = undefined;
+    entry.previewBinaryCache = undefined;
+    entry.headerCache = entry.hostHeader;
+    entry.sliceCache?.clear();
+    entry.lodCache?.clear();
+    this.httpCtx.remoteSizeCache.delete(entry.dataUri.toString());
+  }
+
+  unregisterFile(entryId: string): void {
+    const entry = this.files.get(entryId);
+    if (!entry) return;
+    this.files.delete(entryId);
+    for (const res of entry.responses || []) res.destroy();
+    entry.responses?.clear();
+    this.resetEntry(entry);
+  }
+
+  releaseWebview(webviewId: string, loadId?: string): void {
+    for (const [id, entry] of this.files) {
+      if (entry.webviewId === webviewId && (!loadId || entry.loadId === loadId)) this.unregisterFile(id);
+    }
+  }
+
   stop(): void {
+    this.stopped = true;
+    for (const id of this.files.keys()) this.unregisterFile(id);
+    for (const handle of [...this.inflightFileStreams]) handle.destroy();
+    this.priorityQueue.length = 0;
+    this.httpCtx.remoteSizeCache.clear();
     if (this.cleanupInterval) {
       clearInterval(this.cleanupInterval);
       this.cleanupInterval = null;
     }
     this.server?.close();
+    this.server?.closeAllConnections?.();
     this.server = null;
   }
 
-  registerFile(uri: vscode.Uri, dataUri?: vscode.Uri, hostHeader?: NiiHeader): string {
+  registerFile(
+    uri: vscode.Uri,
+    dataUri?: vscode.Uri,
+    hostHeader?: NiiHeader,
+    webviewId?: string,
+    loadId?: string,
+  ): string {
     const id = String(this.idCounter++);
     const data = dataUri || uri;
-    let sourceStamp: string | undefined;
+    let sourceStamp: string | undefined, headerStamp: string | undefined;
+    const separateImg = data.toString() !== uri.toString();
     try {
-      const st = fs.statSync(data.fsPath);
-      sourceStamp = `${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
+      if (localFilePath(data)) sourceStamp = sourceVersion(data, fs.statSync(localFilePath(data)));
+      if (separateImg && localFilePath(uri)) headerStamp = sourceVersion(uri, fs.statSync(localFilePath(uri)));
     } catch {
       /* virtual FS: no local stamp */
     }
     this.files.set(id, {
       sourceStamp,
+      headerStamp,
+      webviewId,
+      loadId,
+      lastAccess: Date.now(),
       uri,
       dataUri: data,
-      separateImg: data.toString() !== uri.toString(),
+      separateImg,
       id,
       headerCache: hostHeader,
       hostHeader,
@@ -273,10 +344,11 @@ export class LocalFileProxy {
   }
 
   private ensureGzipScan(entry: FileEntry, onProgress?: (pct: number) => void): GzipScanSession | null {
-    const fsPath = entry.uri.fsPath;
-    if (!fsPath || !fsPath.endsWith('.gz')) return null;
+    const fsPath = this.headerPath(entry);
+    if (!fsPath || !/\.gz$/i.test(fsPath) || entry.separateImg) return null;
     if (entry.gzipScan) return entry.gzipScan;
-    const session = GzipScanSession.start(fsPath, undefined, onProgress, {
+    entry.gzipController = new AbortController();
+    const session = GzipScanSession.start(fsPath, entry.gzipController.signal, onProgress, {
       directory: vscode.workspace.getConfiguration('niftispy').get<string>('remoteCacheDirectory', '') || undefined,
       budgetBytes:
         Math.max(0, vscode.workspace.getConfiguration('niftispy').get<number>('remoteCacheBudgetMB', 4096)) *
@@ -301,22 +373,27 @@ export class LocalFileProxy {
   private readonly maxConcurrentRequests = 32;
   private activeRequests = 0;
 
-  private async validateEntrySource(entry: FileEntry): Promise<void> {
+  async validateEntrySource(entry: FileEntry): Promise<void> {
     if (!entry.dataUri.fsPath || !['file', 'vscode-remote'].includes(entry.dataUri.scheme)) return;
     const st = await fs.promises.stat(entry.dataUri.fsPath);
-    const stamp = `${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
-    if (entry.sourceStamp && entry.sourceStamp !== stamp) {
-      entry.dataCache = undefined;
-      entry.headerCache = entry.hostHeader;
-      entry.previewBinaryCache = undefined;
-      entry.gzipScan = undefined;
-      entry.gzipIndex = undefined;
-      entry.unpackPath = undefined;
+    const stamp = sourceVersion(entry.dataUri, st);
+    const headerStamp = entry.separateImg
+      ? sourceVersion(entry.uri, await fs.promises.stat(this.headerPath(entry)))
+      : undefined;
+    if (
+      (entry.sourceStamp && stamp !== entry.sourceStamp) ||
+      (entry.headerStamp && headerStamp !== entry.headerStamp)
+    ) {
+      this.resetEntry(entry);
       entry.size = st.size;
-      entry.sliceCache?.clear();
-      entry.lodCache?.clear();
+      // Never mix planes from a new source with a previous preview/header.
+      if (entry.webviewId || entry.hostHeader) {
+        entry.stale = true;
+        throw new Error('File changed. Reopen the image.');
+      }
     }
     entry.sourceStamp = stamp;
+    entry.headerStamp = headerStamp;
     if (entry.unpackPath && !(await fs.promises.stat(entry.unpackPath).catch(() => null))) {
       entry.unpackPath = undefined;
       entry.gzipScan = undefined;
@@ -324,11 +401,11 @@ export class LocalFileProxy {
   }
 
   private headerPath(entry: FileEntry): string {
-    return entry.uri.fsPath;
+    return localFilePath(entry.uri);
   }
 
   private dataPath(entry: FileEntry): string {
-    return (entry.dataUri || entry.uri).fsPath;
+    return localFilePath(entry.dataUri || entry.uri);
   }
 
   private parseEntryHeader(entry: FileEntry, bytes: Uint8Array): NiiHeader | null {
@@ -336,7 +413,7 @@ export class LocalFileProxy {
     return parseNiiHeaderQuick(bytes, { separateImg: !!entry.separateImg });
   }
 
-  private enqueueRequest(priority: number, execute: () => Promise<void>, opts?: { preemptible?: boolean }): void {
+  private enqueueRequest(priority: number, execute: () => Promise<void>, cancelBackground?: () => void): void {
     if (priority > REQUEST_PRIORITY.file) this.pauseBackgroundFileLoads();
     // Binary insert into sorted array — O(log n) instead of O(n log n) sort
     let lo = 0,
@@ -346,7 +423,7 @@ export class LocalFileProxy {
       if (this.priorityQueue[mid].priority > priority) lo = mid + 1;
       else hi = mid;
     }
-    this.priorityQueue.splice(lo, 0, { priority, execute, preemptible: opts?.preemptible });
+    this.priorityQueue.splice(lo, 0, { priority, execute, cancelBackground });
     this.processPriorityQueue();
   }
 
@@ -354,7 +431,10 @@ export class LocalFileProxy {
     for (const handle of [...this.inflightFileStreams]) {
       if (handle.background) handle.destroy();
     }
-    this.priorityQueue = this.priorityQueue.filter((job) => !job.preemptible);
+    this.priorityQueue = this.priorityQueue.filter((job) => {
+      job.cancelBackground?.();
+      return !job.cancelBackground;
+    });
   }
 
   private processPriorityQueue(): void {
@@ -501,6 +581,9 @@ export class LocalFileProxy {
       return;
     }
 
+    entry.lastAccess = Date.now();
+    (entry.responses ??= new Set()).add(_res);
+    _res.once('close', () => entry.responses?.delete(_res));
     const priority = headerMatch
       ? REQUEST_PRIORITY.header
       : previewMatch
@@ -526,9 +609,10 @@ export class LocalFileProxy {
       priority,
       async () => {
         try {
+          if (_res.destroyed || !this.files.has(entry.id)) return;
           _res.setHeader('Server-Timing', `queue;dur=${(performance.now() - queuedAt).toFixed(2)}`);
           await this.validateEntrySource(entry);
-          if (_res.destroyed) return;
+          if (_res.destroyed || !this.files.has(entry.id)) return;
           if (headerMatch) {
             await this.handleHeader(entry, _res, _req);
             return;
@@ -577,13 +661,17 @@ export class LocalFileProxy {
           }
 
           await handleFile(entry, _res, _req, this.httpCtx);
-        } catch (err) {
-          console.error('LocalFileProxy error:', err);
-          _res.writeHead(500);
-          _res.end(String(err));
+        } catch {
+          if (_res.destroyed || _res.writableEnded) return;
+          if (_res.headersSent) {
+            _res.destroy();
+            return;
+          }
+          _res.writeHead(entry.stale ? 409 : 500);
+          _res.end('Image read failed. Reopen the image if it changed.');
         }
       },
-      { preemptible: backgroundFile },
+      backgroundFile ? () => _res.destroy() : undefined,
     );
   }
 
@@ -594,8 +682,8 @@ export class LocalFileProxy {
         return;
       }
 
-      const fsPath = entry.uri.fsPath;
-      const isGzip = fsPath ? fsPath.endsWith('.gz') : entry.uri.toString().endsWith('.gz');
+      const fsPath = this.headerPath(entry);
+      const isGzip = /\.gz(?:$|[?#])/i.test(fsPath || entry.uri.toString());
 
       if (isGzip) {
         const session = this.ensureGzipScan(entry);
@@ -637,10 +725,8 @@ export class LocalFileProxy {
       } else if (entry.uri.scheme === 'http' || entry.uri.scheme === 'https') {
         headerBytes = await readHttpPartial(entry.uri.toString(), 0, 543);
       } else {
-        const fullData = await vscode.workspace.fs.readFile(entry.uri);
-        entry.dataCache = new Uint8Array(fullData.buffer, fullData.byteOffset, fullData.byteLength);
-        entry.lastAccess = Date.now();
-        headerBytes = entry.dataCache.slice(0, 544);
+        const { rawData } = await this.loadFileData(entry);
+        headerBytes = rawData.subarray(0, 544);
       }
 
       const header = this.parseEntryHeader(entry, headerBytes);
@@ -669,222 +755,56 @@ export class LocalFileProxy {
       return { rawData: entry.dataCache, header: entry.headerCache };
     }
 
-    if (entry.pendingLoad) {
-      return entry.pendingLoad;
+    // Each reader may leave independently. Stop the shared read only when
+    // the last user leaves, or immediately when the registration is revoked.
+    if (!entry.pendingLoad) {
+      const controller = new AbortController();
+      const promise = this.readFileData(entry, controller.signal).finally(() => {
+        if (entry.pendingLoad?.controller === controller) entry.pendingLoad = undefined;
+      });
+      entry.pendingLoad = { controller, promise, users: 0 };
     }
-
-    const fileUri = entry.dataUri || entry.uri;
-    const fsPath = fileUri.fsPath;
-    const isGzip = fsPath ? fsPath.endsWith('.gz') : fileUri.toString().endsWith('.gz');
-    const isLocal = !!fsPath;
-    const isHttpRemote = fileUri.scheme === 'http' || fileUri.scheme === 'https';
-
-    entry.pendingLoad = (async () => {
-      try {
-        let header: NiiHeader | null;
-        let rawData: Uint8Array;
-
-        if (entry.separateImg) {
-          const headerData = await vscode.workspace.fs.readFile(entry.uri);
-          header = this.parseEntryHeader(
-            entry,
-            new Uint8Array(headerData.buffer, headerData.byteOffset, headerData.byteLength),
-          );
-          const fullData = await vscode.workspace.fs.readFile(fileUri);
-          rawData = new Uint8Array(fullData.buffer, fullData.byteOffset, fullData.byteLength);
-          if (header) entry.headerCache = header;
-          entry.dataCache = rawData;
-        } else if (isLocal && isGzip) {
-          if (entry.dataCache) {
-            rawData = entry.dataCache;
-            header = entry.headerCache || this.parseEntryHeader(entry, rawData);
-          } else {
-            const fullData = await vscode.workspace.fs.readFile(fileUri);
-            if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-            const decompressed = await gunzipAsync(fullData, signal);
-            rawData = decompressed;
-            header = this.parseEntryHeader(entry, rawData);
-            entry.dataCache = rawData;
-          }
-        } else if (isLocal && !isGzip) {
-          if (entry.dataCache) {
-            rawData = entry.dataCache;
-          } else {
-            const fullData = await vscode.workspace.fs.readFile(fileUri);
-            rawData = new Uint8Array(fullData.buffer, fullData.byteOffset, fullData.byteLength);
-            entry.dataCache = rawData;
-          }
-          header = entry.headerCache || this.parseEntryHeader(entry, rawData);
-        } else if (isGzip) {
-          // Remote gzip files benefit from parallel compressed download followed
-          // by local decompression, which is faster than a single HTTP stream on
-          // high-bandwidth or high-latency links.
-          if (entry.dataCache) {
-            rawData = entry.dataCache;
-          } else {
-            let compressed: Uint8Array;
-            if (isHttpRemote) {
-              let compressedSize = entry.size;
-              if (!compressedSize) {
-                compressedSize = await getHttpRemoteSize(fileUri.toString(), this.httpCtx);
-                entry.size = compressedSize;
-              }
-              compressed = await downloadHttpFileInChunks(fileUri.toString(), compressedSize, signal);
-            } else {
-              const fullData = await vscode.workspace.fs.readFile(fileUri);
-              compressed = new Uint8Array(fullData.buffer, fullData.byteOffset, fullData.byteLength);
-            }
-            if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-            const decompressed = await gunzipAsync(compressed, signal);
-            rawData = decompressed;
-            entry.dataCache = rawData;
-          }
-          header = entry.headerCache || this.parseEntryHeader(entry, rawData);
-        } else if (isHttpRemote) {
-          // Remote uncompressed HTTP(S) file: use parallel Range requests
-          // to saturate bandwidth instead of a single sequential read.
-          if (entry.dataCache) {
-            rawData = entry.dataCache;
-          } else {
-            let totalSize = entry.size;
-            if (!totalSize) {
-              totalSize = await getHttpRemoteSize(fileUri.toString(), this.httpCtx);
-              entry.size = totalSize;
-            }
-            rawData = await downloadHttpFileInChunks(fileUri.toString(), totalSize, signal);
-            entry.dataCache = rawData;
-          }
-          header = entry.headerCache || this.parseEntryHeader(entry, rawData);
-        } else {
-          const fullData = await vscode.workspace.fs.readFile(fileUri);
-          if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-          rawData = new Uint8Array(fullData.buffer, fullData.byteOffset, fullData.byteLength);
-          header = this.parseEntryHeader(entry, rawData);
-          entry.dataCache = rawData;
-        }
-
-        if (header) entry.headerCache = header;
-        entry.lastAccess = Date.now();
-
-        if (this.volumeCache && header) {
-          const uriKey = entry.uri.toString();
-          const cached = this.volumeCache.get(uriKey);
-          if (!cached) {
-            const { nx, ny, nz, datatype, scl_slope, scl_inter, littleEndian, voxOffset } = header;
-            const n = nx * ny * nz;
-            const byteOff = rawData.byteOffset + voxOffset;
-            const le = littleEndian;
-            const elemSize =
-              datatype === 64
-                ? 8
-                : datatype === 8 || datatype === 16 || datatype === 768
-                  ? 4
-                  : datatype === 4 || datatype === 512
-                    ? 2
-                    : 1;
-            const canUseTypedArray =
-              byteOff % elemSize === 0 && byteOff + n * elemSize <= rawData.buffer.byteLength && le;
-
-            let voxelData:
-              | Int8Array
-              | Uint8Array
-              | Int16Array
-              | Uint16Array
-              | Int32Array
-              | Uint32Array
-              | Float32Array
-              | Float64Array;
-            switch (datatype) {
-              case 2:
-                voxelData = canUseTypedArray
-                  ? new Uint8Array(rawData.buffer, byteOff, n)
-                  : new Uint8Array(rawData.slice(voxOffset, voxOffset + n));
-                break;
-              case 4:
-                voxelData = canUseTypedArray ? new Int16Array(rawData.buffer, byteOff, n) : new Int16Array(n);
-                break;
-              case 8:
-                voxelData = canUseTypedArray ? new Int32Array(rawData.buffer, byteOff, n) : new Int32Array(n);
-                break;
-              case 16:
-                voxelData = canUseTypedArray ? new Float32Array(rawData.buffer, byteOff, n) : new Float32Array(n);
-                break;
-              case 64:
-                voxelData = canUseTypedArray ? new Float64Array(rawData.buffer, byteOff, n) : new Float64Array(n);
-                break;
-              case 256:
-                voxelData = canUseTypedArray ? new Int8Array(rawData.buffer, byteOff, n) : new Int8Array(n);
-                break;
-              case 512:
-                voxelData = canUseTypedArray ? new Uint16Array(rawData.buffer, byteOff, n) : new Uint16Array(n);
-                break;
-              case 768:
-                voxelData = canUseTypedArray ? new Uint32Array(rawData.buffer, byteOff, n) : new Uint32Array(n);
-                break;
-              default:
-                voxelData = new Float32Array(n);
-                break;
-            }
-
-            if (!canUseTypedArray && datatype !== 2 && datatype !== 256) {
-              const view = new DataView(rawData.buffer, byteOff, n * elemSize);
-              switch (datatype) {
-                case 4: {
-                  const a = voxelData as Int16Array;
-                  for (let i = 0; i < n; i++) a[i] = view.getInt16(i * 2, le);
-                  break;
-                }
-                case 8: {
-                  const a = voxelData as Int32Array;
-                  for (let i = 0; i < n; i++) a[i] = view.getInt32(i * 4, le);
-                  break;
-                }
-                case 16: {
-                  const a = voxelData as Float32Array;
-                  for (let i = 0; i < n; i++) a[i] = view.getFloat32(i * 4, le);
-                  break;
-                }
-                case 64: {
-                  const a = voxelData as Float64Array;
-                  for (let i = 0; i < n; i++) a[i] = view.getFloat64(i * 8, le);
-                  break;
-                }
-                case 512: {
-                  const a = voxelData as Uint16Array;
-                  for (let i = 0; i < n; i++) a[i] = view.getUint16(i * 2, le);
-                  break;
-                }
-                case 768: {
-                  const a = voxelData as Uint32Array;
-                  for (let i = 0; i < n; i++) a[i] = view.getUint32(i * 4, le);
-                  break;
-                }
-              }
-            }
-
-            let min = Infinity,
-              max = -Infinity;
-            const sampleStep = Math.max(1, Math.floor(n / 50000));
-            const slope = scl_slope || 1;
-            const inter = scl_inter || 0;
-            for (let i = 0; i < n; i += sampleStep) {
-              const v = (voxelData as ArrayLike<number>)[i] * slope + inter;
-              if (v < min) min = v;
-              if (v > max) max = v;
-            }
-            if (min === max) max = min + 1;
-
-            this.volumeCache.set(uriKey, { header, voxelData, min, max, slope, inter });
-          }
-        }
-
-        return { rawData, header };
-      } finally {
+    const job = entry.pendingLoad;
+    job.users++;
+    const consumer = signal ? AbortSignal.any([signal, job.controller.signal]) : job.controller.signal;
+    try {
+      return await waitForRead(job.promise, consumer);
+    } finally {
+      if (--job.users === 0 && entry.pendingLoad === job) {
         entry.pendingLoad = undefined;
+        job.controller.abort();
       }
-    })();
+    }
+  }
 
-    return entry.pendingLoad;
+  private async readFileData(entry: FileEntry, signal: AbortSignal) {
+    const fileUri = entry.dataUri || entry.uri;
+    let rawData = entry.dataCache;
+    if (!rawData) {
+      const filePath = this.dataPath(entry);
+      if (filePath) {
+        rawData = await fs.promises.readFile(filePath, { signal });
+      } else if (fileUri.scheme === 'http' || fileUri.scheme === 'https') {
+        const size = entry.size || (await getHttpRemoteSize(fileUri.toString(), this.httpCtx, signal));
+        signal.throwIfAborted();
+        entry.size = size;
+        rawData = await downloadHttpFileInChunks(fileUri.toString(), size, signal);
+      } else rawData = await vscode.workspace.fs.readFile(fileUri);
+      signal.throwIfAborted();
+      if (/\.gz$/i.test(fileUri.path || filePath)) rawData = await gunzipAsync(rawData, signal);
+    }
+    const header =
+      entry.headerCache ||
+      this.parseEntryHeader(entry, entry.separateImg ? await vscode.workspace.fs.readFile(entry.uri) : rawData);
+    signal.throwIfAborted();
+    if (!header) throw new Error('Invalid image header');
+    volumeLayout(header, rawData.length);
+    // This cache belongs to the open file only. Never promote unversioned
+    // proxy reads into the local cache (or truncate a 4-D image to frame 0).
+    entry.headerCache = header;
+    entry.dataCache = rawData;
+    entry.lastAccess = Date.now();
+    return { rawData, header };
   }
 
   async extractPreviewForWebview(
@@ -903,40 +823,32 @@ export class LocalFileProxy {
     const entry = this.files.get(entryId);
     if (!entry) return null;
 
-    const fsPath = entry.uri.fsPath;
+    const fsPath = this.dataPath(entry);
     const uriStr = entry.uri.toString();
-    const isGzip = fsPath ? fsPath.endsWith('.gz') : uriStr.endsWith('.gz');
+    const isGzip = /\.gz(?:$|[?#])/i.test(fsPath || uriStr);
     const isLocal = !!fsPath;
 
     try {
       if (isLocal && !isGzip) {
         if (!entry.headerCache) {
-          const headerBytes = await readLocalFilePartial(fsPath!, 0, 543);
+          const headerBytes = await readLocalFilePartial(this.headerPath(entry), 0, 543);
           const header = this.parseEntryHeader(entry, headerBytes);
           if (!header) return null;
           entry.headerCache = header;
         }
 
         const header = entry.headerCache;
-        const { nx, ny, nz, voxOffset, bytesPerVoxel } = header;
+        volumeLayout(header, (await fs.promises.stat(fsPath)).size);
+        const { nx, ny, nz } = header;
         const axMid = Math.floor(nz / 2);
         const coMid = Math.floor(ny / 2);
         const saMid = Math.floor(nx / 2);
-        const sliceStart = voxOffset + axMid * nx * ny * bytesPerVoxel;
-        const sliceEnd = sliceStart + nx * ny * bytesPerVoxel;
-
-        // Extract all three preview slices in parallel for local .nii files
         const [axialSlice, coronalSlice, sagittalSlice] = await Promise.all([
-          readLocalFilePartial(fsPath!, sliceStart, sliceEnd - 1).then((bytes) =>
-            extractAxialSliceFromRange(bytes, header),
-          ),
-          extractCoronalSliceFromRange(fsPath!, header, coMid)
-            .then((s) => s || new Float32Array(nx * nz))
-            .catch(() => new Float32Array(nx * nz)),
-          extractSagittalSliceFromRange(fsPath!, header, saMid)
-            .then((s) => s || new Float32Array(ny * nz))
-            .catch(() => new Float32Array(ny * nz)),
+          extractLocalSlice(fsPath, header, 'axial', axMid, 0, 1, signal),
+          extractLocalSlice(fsPath, header, 'coronal', coMid, 0, 1, signal),
+          extractLocalSlice(fsPath, header, 'sagittal', saMid, 0, 1, signal),
         ]);
+        if (!axialSlice || !coronalSlice || !sagittalSlice) throw new Error('Incomplete image preview');
 
         let min = Infinity,
           max = -Infinity;
@@ -962,7 +874,7 @@ export class LocalFileProxy {
       if (isLocal && isGzip) {
         const session = this.ensureGzipScan(entry);
         if (session) {
-          const preview = await session.z0;
+          const preview = signal ? await waitForRead(session.z0, signal) : await session.z0;
           if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
           entry.headerCache = preview.header;
           return {
@@ -978,7 +890,7 @@ export class LocalFileProxy {
         }
         const { header, axialSlice } = await streamingGunzipPreview(fsPath!, signal);
         if (!header) return null;
-        const { nx, ny, nz } = header;
+        const { nx, ny } = header;
         let min = Infinity,
           max = -Infinity;
         for (let i = 0; i < axialSlice.length; i++) {
@@ -987,7 +899,7 @@ export class LocalFileProxy {
         }
         return {
           header,
-          slices: { axial: axialSlice, coronal: new Float32Array(nx * nz), sagittal: new Float32Array(ny * nz) },
+          slices: { axial: axialSlice, coronal: new Float32Array(0), sagittal: new Float32Array(0) },
           globalMin: min,
           globalMax: max,
           // streamingGunzipPreview now returns z=0 slice for instant preview
@@ -1005,7 +917,8 @@ export class LocalFileProxy {
           try {
             const { header, axialSlice } = await streamingHttpGunzipPreview(uriStr, signal);
             if (!header) return null;
-            const { nx, ny, nz } = header;
+            entry.headerCache = header;
+            const { nx, ny } = header;
             let min = Infinity,
               max = -Infinity;
             for (let i = 0; i < axialSlice.length; i++) {
@@ -1014,7 +927,7 @@ export class LocalFileProxy {
             }
             return {
               header,
-              slices: { axial: axialSlice, coronal: new Float32Array(nx * nz), sagittal: new Float32Array(ny * nz) },
+              slices: { axial: axialSlice, coronal: new Float32Array(0), sagittal: new Float32Array(0) },
               globalMin: min,
               globalMax: max,
               // streamingHttpGunzipPreview now returns z=0 slice for instant preview
@@ -1028,16 +941,16 @@ export class LocalFileProxy {
           }
         } else {
           try {
-            const headerBytes = await readHttpPartial(uriStr, 0, 543);
+            const headerBytes = await readHttpPartial(uriStr, 0, 543, signal);
             const header = this.parseEntryHeader(entry, headerBytes);
             if (!header) return null;
             entry.headerCache = header;
 
-            const { nx, ny, nz, voxOffset, bytesPerVoxel } = header;
+            const { nx, ny, voxOffset, bytesPerVoxel } = header;
             // Use z=0 slice for instant preview (right after header)
             const sliceStart = voxOffset;
             const sliceEnd = voxOffset + nx * ny * bytesPerVoxel - 1;
-            const sliceBytes = await readHttpPartial(uriStr, sliceStart, sliceEnd);
+            const sliceBytes = await readHttpPartial(uriStr, sliceStart, sliceEnd, signal);
             const axialSlice = extractAxialSliceFromRange(sliceBytes, header);
 
             let min = Infinity,
@@ -1049,7 +962,7 @@ export class LocalFileProxy {
 
             return {
               header,
-              slices: { axial: axialSlice, coronal: new Float32Array(nx * nz), sagittal: new Float32Array(ny * nz) },
+              slices: { axial: axialSlice, coronal: new Float32Array(0), sagittal: new Float32Array(0) },
               globalMin: min,
               globalMax: max,
               sliceIdx: { axial: 0, coronal: Math.floor(ny / 2), sagittal: Math.floor(nx / 2) },
@@ -1087,7 +1000,7 @@ export class LocalFileProxy {
       };
     } catch (err) {
       if (isAbortError(err)) return null;
-      console.error('extractPreviewForWebview error:', err);
+      this.accessLog?.('[proxy] preview extraction failed');
       return null;
     }
   }

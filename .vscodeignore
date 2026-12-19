@@ -65,8 +65,13 @@ coverage/**
 *.log
 native-wasm/src/**
 File-Icons.png
-tests/**
-benchmarks/**
 *.vsix
 fbp_t1.npy
 package-lock.json
+.github/**
+.prettier*
+.eslintrc*
+eslint.config.*
+dist/*.webview.cjs
+**/*.tsbuildinfo
+dist/niftispy-icon-theme.json

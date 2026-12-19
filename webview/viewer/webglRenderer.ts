@@ -59,7 +59,7 @@ export class WebGLRenderer {
   private isWebGL2 = false;
   private floatLinear = false;
   private volume3DReady = false;
-  private volume3DSize = 0;
+  private volumeShape: [number, number, number] = [0, 0, 0];
   // Chunked 3D texture fields
   private texture3DChunks: WebGLTexture[] = [];
   private chunkZSize = 0;
@@ -113,7 +113,7 @@ uniform float u_range;
 void main() {
   float val = texture2D(u_image, v_texCoord).r;
   float t = clamp((val - u_lo) / u_range, 0.0, 1.0);
-  vec4 color = texture2D(u_lut, vec2(t, 0.5));
+  vec4 color = texture2D(u_lut, vec2((floor(t * 255.0 + 0.5) + 0.5) / 256.0, 0.5));
   gl_FragColor = color;
 }`;
 
@@ -142,10 +142,10 @@ void main() {
   // windowLevel/windowWidth arrive in normalized [0,1] space (same
   // convention as the CPU painter) — normalize before windowing or
   // every nonzero voxel saturates to white.
-  float norm = (rawValue - u_dataMin) / max(u_dataRange, 1e-6);
+  float norm = (rawValue - u_dataMin) / u_dataRange;
   float lo = u_windowLevel - u_windowWidth * 0.5;
   float t = clamp((norm - lo) / u_windowWidth, 0.0, 1.0);
-  vec4 color = texture(u_lut, vec2(t, 0.5));
+  vec4 color = texture(u_lut, vec2((floor(t * 255.0 + 0.5) + 0.5) / 256.0, 0.5));
   fragColor = color;
 }`;
 
@@ -206,10 +206,10 @@ void main() {
   // as the CPU painter: norm = (v - globalMin) / (globalMax - globalMin),
   // t = (norm - lo) / width). Windowing raw voxel values against that
   // [0,1] range saturated every nonzero voxel to white.
-  float norm = (scaledValue - u_dataMin) / max(u_dataRange, 1e-6);
+  float norm = (scaledValue - u_dataMin) / u_dataRange;
   float lo = u_windowLevel - u_windowWidth * 0.5;
   float t = clamp((norm - lo) / u_windowWidth, 0.0, 1.0);
-  vec4 color = texture(u_colormap, vec2(t, 0.5));
+  vec4 color = texture(u_colormap, vec2((floor(t * 255.0 + 0.5) + 0.5) / 256.0, 0.5));
   fragColor = color;
 }`;
   }
@@ -247,8 +247,8 @@ void main() {
       this.glCanvas = glCanvas;
       this.gl = gl1;
       this.isWebGL2 = false;
-      this.floatLinear = false;
       this.supportsFloatTexture = !!gl1.getExtension('OES_texture_float');
+      this.floatLinear = !!gl1.getExtension('OES_texture_float_linear');
       if (!this.supportsFloatTexture) {
         this.glCanvas = null;
         this.gl = null;
@@ -353,6 +353,7 @@ void main() {
     dst?: { x: number; y: number; w: number; h: number },
   ): boolean {
     if (!this.ready || !this.gl || !this.program || !this.supportsFloatTexture || !this.glCanvas) return false;
+    if (sliceData.length !== w * h) return false;
     const gl = this.gl;
     const { min: globalMin, max: globalMax } = this.deps.getDataRange();
 
@@ -366,7 +367,7 @@ void main() {
 
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.texture);
-    const filter = this.isWebGL2 && !this.floatLinear ? gl.NEAREST : gl.LINEAR;
+    const filter = this.floatLinear ? gl.LINEAR : gl.NEAREST;
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
@@ -496,7 +497,10 @@ void main() {
   }
 
   uploadVolume3D(data: TypedArray, nx: number, ny: number, nz: number): boolean {
+    this.clearVolume3D();
     if (!this.isWebGL2 || !this.program3D) return false;
+    // Each uploaded texture represents exactly one timepoint.
+    if (data.length !== nx * ny * nz || nx < 1 || ny < 1 || nz < 1) return false;
     const gl2 = this.gl as WebGL2RenderingContext;
 
     const max3DSize = gl2.getParameter(gl2.MAX_3D_TEXTURE_SIZE);
@@ -514,9 +518,6 @@ void main() {
     const maxTextureSize = gl2.getParameter(gl2.MAX_TEXTURE_SIZE);
     const availableMB = (maxTextureSize * maxTextureSize * 4) / (1024 * 1024);
     if (estimatedBytes > availableMB * 1024 * 1024) return false;
-
-    // Clean up any previous chunked textures
-    this.deleteChunkedTextures();
 
     const CHUNK_THRESHOLD = 512 * 1024 * 1024; // 512MB
     const VOLUME_3D_MAX_BYTES = 1 * 1024 * 1024 * 1024; // 1GB
@@ -547,7 +548,18 @@ void main() {
     // the default 4-byte row alignment, or rows shift and the image shears.
     gl2.pixelStorei(gl2.UNPACK_ALIGNMENT, 1);
     try {
-      gl2.texImage3D(gl2.TEXTURE_3D, 0, internalFormat, nx, ny, nz, 0, gl2.RED, glType, data);
+      gl2.texImage3D(
+        gl2.TEXTURE_3D,
+        0,
+        internalFormat,
+        nx,
+        ny,
+        nz,
+        0,
+        kind === 'float' ? gl2.RED : gl2.RED_INTEGER,
+        glType,
+        data,
+      );
     } catch {
       gl2.deleteTexture(this.texture3D);
       this.texture3D = null;
@@ -564,7 +576,7 @@ void main() {
     }
 
     this.volume3DReady = true;
-    this.volume3DSize = nx * ny * nz;
+    this.volumeShape = [nx, ny, nz];
     this.volume3DKind = kind;
     this.chunkCount = 0;
     return true;
@@ -599,7 +611,7 @@ void main() {
       const zEnd = Math.min(zStart + slicesPerChunk, nz);
       const chunkDepth = zEnd - zStart;
       const chunkVoxels = sliceSize * chunkDepth;
-      const chunkData = data.slice(zStart * sliceSize, zStart * sliceSize + chunkVoxels);
+      const chunkData = data.subarray(zStart * sliceSize, zStart * sliceSize + chunkVoxels);
 
       const tex = gl2.createTexture()!;
       gl2.activeTexture(gl2.TEXTURE0);
@@ -611,7 +623,18 @@ void main() {
       gl2.texParameteri(gl2.TEXTURE_3D, gl2.TEXTURE_WRAP_R, gl2.CLAMP_TO_EDGE);
 
       try {
-        gl2.texImage3D(gl2.TEXTURE_3D, 0, internalFormat, nx, ny, chunkDepth, 0, gl2.RED, glType, chunkData);
+        gl2.texImage3D(
+          gl2.TEXTURE_3D,
+          0,
+          internalFormat,
+          nx,
+          ny,
+          chunkDepth,
+          0,
+          kind === 'float' ? gl2.RED : gl2.RED_INTEGER,
+          glType,
+          chunkData,
+        );
       } catch {
         // Clean up already created chunk textures
         for (const t of this.texture3DChunks) {
@@ -637,7 +660,7 @@ void main() {
     }
 
     this.volume3DReady = true;
-    this.volume3DSize = nx * ny * nz;
+    this.volumeShape = [nx, ny, nz];
     this.volume3DKind = kind;
     return true;
   }
@@ -669,6 +692,9 @@ void main() {
     dst?: { x: number; y: number; w: number; h: number },
   ): boolean {
     if (!this.volume3DReady || !this.program3D || !this.isWebGL2 || !this.glCanvas) return false;
+    const [x, y, z] = this.volumeShape;
+    if (nx !== x || ny !== y || nz !== z || ![0, 1, 2].includes(axis)) return false;
+    if (sliceIndex < 0 || sliceIndex >= this.volumeShape[2 - axis] || !Number.isFinite(sliceIndex)) return false;
     // Pick the program matching the uploaded volume's sampler type
     // (sampler3D / isampler3D / usampler3D — see mapVolumeFormat).
     const program =
@@ -722,13 +748,16 @@ void main() {
     gl2.uniform1i(this.u3d_colormap, 1);
     gl2.uniform1f(this.u3d_windowLevel, lo + range * 0.5);
     gl2.uniform1f(this.u3d_windowWidth, range);
-    gl2.uniform1f(this.u3d_sliceIndex, sliceIndex);
+    // Texel centres are at (i + 0.5) / dimension. Sampling i / dimension
+    // would blend two adjacent planes with LINEAR float filtering.
+    gl2.uniform1f(this.u3d_sliceIndex, sliceIndex + 0.5);
     gl2.uniform1i(this.u3d_axis, axis);
     gl2.uniform3f(this.u3d_volumeSize, nx, ny, nz);
     gl2.uniform1i(this.u3d_flipX, flipX ? 1 : 0);
     gl2.uniform1i(this.u3d_flipY, flipY ? 1 : 0);
-    gl2.uniform1f(this.u3d_slope, slope);
-    gl2.uniform1f(this.u3d_inter, inter);
+    const scaled = Number.isFinite(slope) && slope !== 0;
+    gl2.uniform1f(this.u3d_slope, scaled ? slope : 1);
+    gl2.uniform1f(this.u3d_inter, scaled ? inter : 0);
     // Data range for normalization: windowLevel/windowWidth are passed in
     // normalized [0,1] space, so raw voxel values must be normalized with
     // the volume's (slope/inter-applied) min/max before windowing — same
@@ -844,7 +873,7 @@ void main() {
     }
     this.deleteChunkedTextures();
     this.volume3DReady = false;
-    this.volume3DSize = 0;
+    this.volumeShape = [0, 0, 0];
     this.volume3DKind = 'float';
   }
 

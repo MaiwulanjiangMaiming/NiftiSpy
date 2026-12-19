@@ -104,6 +104,7 @@ self.onmessage = async (e: MessageEvent) => {
         datatype: e.data.datatype ?? 16,
       };
     } else if (type === 'setFileHash') {
+      sharedVolume = null;
       setFileHashForCache(e.data.fileName || '', e.data.fileSize || 0, e.data.identity || '');
     } else if (type === 'invalidateCache') {
       await handleInvalidateCache(e.data);

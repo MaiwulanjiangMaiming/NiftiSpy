@@ -7,6 +7,8 @@ export interface CachedVolume {
   max: number;
   slope: number;
   inter: number;
+  /** File version captured at dispatch for a single-file local load. */
+  sourceVersion?: string;
   timestamp: number;
   byteSize: number;
   activeWebviewId: string | null;
@@ -27,6 +29,37 @@ export class VolumeCache {
   private head: LRUNode | null = null; // most recently used
   private tail: LRUNode | null = null; // least recently used
   private _totalBytes = 0;
+  // A typed-array view may pin a much larger allocation shared by several entries.
+  private readonly backingRefs = new Map<ArrayBufferLike, number>();
+
+  private retain(entry: CachedVolume): void {
+    const buffer = entry.voxelData.buffer;
+    const refs = this.backingRefs.get(buffer) || 0;
+    if (!refs) this._totalBytes += buffer.byteLength;
+    this.backingRefs.set(buffer, refs + 1);
+  }
+
+  private release(entry: CachedVolume): void {
+    const buffer = entry.voxelData.buffer;
+    const refs = this.backingRefs.get(buffer) || 0;
+    if (refs > 1) this.backingRefs.set(buffer, refs - 1);
+    else if (this.backingRefs.delete(buffer)) this._totalBytes -= entry.byteSize;
+  }
+
+  clear(): void {
+    this.head = this.tail = null;
+    this.map.clear();
+    this.backingRefs.clear();
+    this._totalBytes = 0;
+  }
+
+  releaseWebview(webviewId: string, uri?: string): void {
+    for (const { key, entry } of this.map.values()) {
+      if ((!uri || key === uri) && entry.activeWebviewId === webviewId) entry.activeWebviewId = null;
+    }
+    this.evictIfNeeded();
+  }
+
   private readonly maxEntries: number;
   private readonly maxBytes: number;
 
@@ -58,9 +91,11 @@ export class VolumeCache {
     this.addToHead(node);
   }
 
-  get(uri: string): CachedVolume | undefined {
+  get(uri: string, sourceVersion?: string): CachedVolume | undefined {
     const node = this.map.get(uri);
     if (!node) return undefined;
+    // An empty version means stat failed. Never use an unverified entry in that case.
+    if (sourceVersion !== undefined && (!sourceVersion || node.entry.sourceVersion !== sourceVersion)) return undefined;
     node.entry.timestamp = Date.now();
     this.moveToHead(node);
     return node.entry;
@@ -69,28 +104,29 @@ export class VolumeCache {
   set(uri: string, volume: Omit<CachedVolume, 'timestamp' | 'byteSize' | 'activeWebviewId'>): void {
     const existing = this.map.get(uri);
     if (existing) {
-      this._totalBytes -= existing.entry.byteSize;
+      this.release(existing.entry);
+      existing.entry.sourceVersion = volume.sourceVersion;
       existing.entry.header = volume.header;
       existing.entry.voxelData = volume.voxelData;
       existing.entry.min = volume.min;
       existing.entry.max = volume.max;
       existing.entry.slope = volume.slope;
       existing.entry.inter = volume.inter;
-      existing.entry.byteSize = volume.voxelData.byteLength;
+      existing.entry.byteSize = volume.voxelData.buffer.byteLength;
       existing.entry.timestamp = Date.now();
-      this._totalBytes += existing.entry.byteSize;
+      this.retain(existing.entry);
       this.moveToHead(existing);
     } else {
       const entry: CachedVolume = {
         ...volume,
         timestamp: Date.now(),
-        byteSize: volume.voxelData.byteLength,
+        byteSize: volume.voxelData.buffer.byteLength,
         activeWebviewId: null,
       };
       const node: LRUNode = { key: uri, entry, prev: null, next: null };
       this.map.set(uri, node);
       this.addToHead(node);
-      this._totalBytes += entry.byteSize;
+      this.retain(entry);
     }
     this.evictIfNeeded();
   }
@@ -107,24 +143,16 @@ export class VolumeCache {
   }
 
   evictIfNeeded(): void {
-    // Evict from tail (LRU) until under both limits.
-    // Skip entries with active webviews instead of stopping —
-    // previously a single active entry at the tail would block
-    // eviction of all idle entries before it, potentially causing OOM.
-    while (this.tail && (this.map.size > this.maxEntries || this._totalBytes > this.maxBytes)) {
-      const lru = this.tail;
-      if (lru.entry.activeWebviewId !== null) {
-        // Skip this active entry — move it to head so we can inspect
-        // the next LRU candidate. If all entries are active, stop.
-        this.removeNode(lru);
-        this.addToHead(lru);
-        // If moving it didn't change the tail, all entries are active
-        if (this.tail === lru) break;
-        continue;
+    // Visit each entry at most once. Active volumes may exceed the budget on their own.
+    let node = this.tail;
+    while (node && (this.map.size > this.maxEntries || this._totalBytes > this.maxBytes)) {
+      const prev = node.prev;
+      if (node.entry.activeWebviewId === null) {
+        this.removeNode(node);
+        this.map.delete(node.key);
+        this.release(node.entry);
       }
-      this.removeNode(lru);
-      this.map.delete(lru.key);
-      this._totalBytes -= lru.entry.byteSize;
+      node = prev;
     }
   }
 
@@ -141,7 +169,7 @@ export class VolumeCache {
       if (age > ttl) {
         this.removeNode(node);
         this.map.delete(node.key);
-        this._totalBytes -= node.entry.byteSize;
+        this.release(node.entry);
       }
       node = prev;
     }

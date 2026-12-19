@@ -47,19 +47,22 @@ export class GzipVolumeLoader {
       let preallocSize = 0;
       try {
         const fd = fs.openSync(fsPath, 'r');
-        const stat = fs.fstatSync(fd);
-        if (stat.size > 8) {
-          const tail = Buffer.alloc(8);
-          fs.readSync(fd, tail, 0, 8, stat.size - 8);
-          const isize = tail.readUInt32LE(4);
-          // Sanity: ISIZE must be > compressed size (decompressing expands),
-          // non-zero, and < 4GB (otherwise it wrapped and we can't trust it).
-          if (isize > 0 && isize < 0xffffffff && isize > stat.size) {
-            outputBuf = Buffer.allocUnsafe(isize);
-            preallocSize = isize;
+        try {
+          const stat = fs.fstatSync(fd);
+          if (stat.size > 8) {
+            const tail = Buffer.alloc(8);
+            fs.readSync(fd, tail, 0, 8, stat.size - 8);
+            const isize = tail.readUInt32LE(4);
+            // Sanity: ISIZE must be > compressed size (decompressing expands),
+            // non-zero, and < 4GB (otherwise it wrapped and we can't trust it).
+            if (isize > 0 && isize <= 1024 * 1024 * 1024 && isize > stat.size) {
+              outputBuf = Buffer.allocUnsafe(isize);
+              preallocSize = isize;
+            }
           }
+        } finally {
+          fs.closeSync(fd);
         }
-        fs.closeSync(fd);
       } catch {
         /* fall back to chunks[] path */
       }
@@ -144,10 +147,10 @@ export class GzipVolumeLoader {
         resolved = true;
         tDecompressEnd = performance.now();
         let buf: Buffer;
-        if (outputBuf && outputOffset === preallocSize) {
+        if (outputBuf) {
           // Pre-alloc success: use buffer directly, NO concat.
           // Saves one 465MB copy (~50-80ms) and 465MB peak memory.
-          buf = outputBuf;
+          buf = outputBuf.subarray(0, outputOffset);
         } else {
           buf = Buffer.concat(chunks, totalSize);
         }
@@ -164,7 +167,13 @@ export class GzipVolumeLoader {
         // Compute min/max in a single pass over the fully decompressed data.
         // This is "free" — we're already touching the data once for cache,
         // and it gives exact stats (vs. the sampled computeVoxelStats).
-        const stats = computeVoxelStats(rawData, header, fsPath);
+        let stats;
+        try {
+          stats = computeVoxelStats(rawData, header, fsPath);
+        } catch (err) {
+          reject(err);
+          return;
+        }
         const tStatsEnd = performance.now();
         timing.fsToFirstData = +(tFirstData - tFsStart).toFixed(1);
         timing.headerParse = +(tHeaderParsed - tFirstData).toFixed(1);
