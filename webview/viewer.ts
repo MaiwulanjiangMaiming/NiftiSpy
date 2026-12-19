@@ -11,6 +11,14 @@ import { computeMIP, rotAxisAngle, mul3 } from './viewer/mip';
 import { drawMeasurements, type Measurement } from './viewer/measure';
 import { showToast, initTooltipSystem } from './viewer/ui';
 import { Float32Pool, BandwidthEstimator } from './viewer/pools';
+import {
+  HostSliceCache,
+  decodeHostSliceMessage,
+  hostSliceGzipSupported,
+  hostSliceKey,
+  planHostPrefetch,
+  type HostSlicePayload,
+} from './viewer/hostSlices';
 import { voxelToWorld, worldToVoxel } from './viewer/geometry';
 import {
   getAnatomicalAxisDir,
@@ -26,6 +34,7 @@ import {
   concatUint8Chunks,
   computeVolumeStatsWebview,
   decodePreviewBinary,
+  decodePreviewFrame,
   sliceHasSignal,
   toFloat32Array,
   toPreviewSlice,
@@ -270,22 +279,59 @@ let currentLoadId = '';
 let hostSliceMode = false;
 let hostSliceEntryId = '';
 let hostSliceSeq = 0;
-const hostSlicePending = new Map<
-  number,
-  {
-    resolve: (v: {
-      type: 'slice';
-      axis: Axis;
-      index: number;
-      factor: number;
-      width: number;
-      height: number;
-      data: Float32Array;
-    }) => void;
-    reject: (e: unknown) => void;
-    timer: ReturnType<typeof setTimeout>;
-  }
->();
+
+interface HostSliceFrame {
+  type: 'slice';
+  axis: Axis;
+  index: number;
+  factor: number;
+  width: number;
+  height: number;
+  data: Float32Array;
+  fromCache?: boolean;
+  /** Bytes actually received from the host (compressed/native), for link stats. */
+  wireBytes?: number;
+  /** True when the host had to scan the gzip stream instead of reading disk. */
+  slow?: boolean;
+}
+
+interface PendingHostSlice {
+  resolve: (v: HostSliceFrame) => void;
+  reject: (e: unknown) => void;
+  timer: ReturnType<typeof setTimeout>;
+  cleanup: () => void;
+  axis: Axis;
+  index: number;
+  factor: number;
+  timeIdx: number;
+}
+
+const hostSlicePending = new Map<number, PendingHostSlice>();
+
+/**
+ * Recently displayed host-relayed planes. Without this every scroll-back paid
+ * the full postMessage round trip plus remote extraction again; with it the
+ * predictive prefetch below can keep sequential scrolling ahead of the wheel.
+ */
+const hostSliceCache = new HostSliceCache();
+
+interface HostPrefetchEntry {
+  requestId: number;
+  axis: Axis;
+  index: number;
+  factor: number;
+  timer: number;
+}
+const hostPrefetchInflight = new Map<string, HostPrefetchEntry>();
+const hostPrefetchTimers = new Map<Axis, number>();
+const hostPrefetchLastIndex: Partial<Record<Axis, number>> = {};
+const hostPrefetchDirection: Partial<Record<Axis, 1 | -1>> = {};
+// Coronal/sagittal planes of a gzip source without a seekable cache require a
+// full-stream scan on the host. Prefetching those would multiply that cost.
+const hostSliceSlow: Partial<Record<Axis, boolean>> = {};
+// Whether a real host response has established the slow/fast state for this
+// axis. Preview-cache hits do not prove that neighbouring planes are cheap.
+const hostSliceSlowKnown: Partial<Record<Axis, boolean>> = {};
 let fullVolumeLoaded = false;
 let interactionInitialized = false;
 // Low-res preview state (Stage 1: strided sub-sampling)
@@ -326,6 +372,9 @@ let lodUpgradeTimer: number | null = null;
 let lastScrollTime = 0;
 let remotePreviewStartedAt = 0;
 let remotePreviewToken = '';
+// Progressive orthogonal previews are compressed asynchronously; a later
+// frame can finish decoding first. Only the newest sequence may paint.
+let remoteOrthoSeq = 0;
 
 const MAX_RESIDENT_IMAGE_DATA = 4;
 const MAX_PARALLEL_VOLUME_LOADS = 2;
@@ -1810,49 +1859,116 @@ function getActiveDownsample(): number {
 }
 
 const HOST_SLICE_TIMEOUT_MS = 12_000;
+const HOST_SLICE_TRANSPORT = 2;
+
+function hostSliceCacheKey(axis: Axis, index: number, factor: number, tIdx = timeIdx): string {
+  return hostSliceKey({ entryId: hostSliceEntryId, axis, index, factor, timeIdx: tIdx });
+}
+
+function cancelHostSliceRequest(requestId: number): void {
+  if (!requestId) return;
+  vscode.postMessage({
+    type: 'sliceCancel',
+    requestId,
+    entryId: hostSliceEntryId,
+    webviewId: currentWebviewId,
+  });
+}
 
 /**
  * Ask the extension host for one plane. In Remote-SSH the host reads it over
  * its own loopback proxy, which avoids depending on VS Code's port forward.
+ *
+ * Transport v2 keeps native 8/16-bit planes (raw) and lets the host gzip them
+ * for the tunnel. A local cache answers the common scroll-back case without a
+ * round trip at all.
  */
 function requestSliceFromHost(
   axis: Axis,
   factor: number,
   index: number,
   signal: AbortSignal,
-): Promise<{
-  type: 'slice';
-  axis: Axis;
-  index: number;
-  factor: number;
-  width: number;
-  height: number;
-  data: Float32Array;
-}> {
+  timeIndex = timeIdx,
+): Promise<HostSliceFrame> {
+  const key = hostSliceCacheKey(axis, index, factor, timeIndex);
+  let cached = hostSliceCache.get(key);
+  // Downsampled interactive requests can reuse a full-resolution plane that is
+  // already resident (the preview seeds one, and the post-scroll upgrade caches
+  // another). That is better than a round trip and costs no extra bandwidth.
+  if (!cached && factor > 1) {
+    for (const alternative of [1, 2, 4]) {
+      if (alternative >= factor) continue;
+      const value = hostSliceCache.get(hostSliceCacheKey(axis, index, alternative, timeIndex));
+      if (value) {
+        cached = value;
+        break;
+      }
+    }
+  }
+  if (cached) {
+    return Promise.resolve({
+      type: 'slice',
+      axis,
+      index,
+      factor: cached.factor,
+      width: cached.width,
+      height: cached.height,
+      data: cached.data,
+      fromCache: true,
+      slow: cached.slow,
+    });
+  }
+
   return new Promise((resolve, reject) => {
     if (signal.aborted) {
       reject(makeAbortError());
       return;
     }
     const requestId = ++hostSliceSeq;
+    // A gzip coronal/sagittal plane without the host's seekable cache may need
+    // a full-stream scan. Do not abandon it after the normal one-RTT budget.
+    const timeoutMs = isGzip && axis !== 'axial' ? 120_000 : HOST_SLICE_TIMEOUT_MS;
+    let cancelled = false;
     const settle = (fn: () => void) => {
       const pending = hostSlicePending.get(requestId);
       if (!pending) return;
       hostSlicePending.delete(requestId);
-      clearTimeout(pending.timer);
-      signal.removeEventListener('abort', onAbort);
+      pending.cleanup();
       fn();
     };
-    const onAbort = () =>
+    const cancelRemote = () => {
+      if (cancelled) return;
+      cancelled = true;
+      cancelHostSliceRequest(requestId);
+    };
+    const onAbort = () => {
+      // The promise is abandoned, but the host still owns a loopback request
+      // and possibly a gzip index extraction. Tell it to drop that work too.
+      cancelRemote();
       settle(() => {
         reject(makeAbortError());
       });
+    };
     const timer = setTimeout(() => {
+      cancelRemote();
       settle(() => {
-        reject(new Error(`Host slice request timed out after ${HOST_SLICE_TIMEOUT_MS / 1000}s`));
+        reject(new Error(`Host slice request timed out after ${timeoutMs / 1000}s`));
       });
-    }, HOST_SLICE_TIMEOUT_MS);
-    hostSlicePending.set(requestId, { resolve, reject, timer });
+    }, timeoutMs);
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', onAbort);
+    };
+    hostSlicePending.set(requestId, {
+      resolve,
+      reject,
+      timer,
+      cleanup,
+      axis,
+      index,
+      factor,
+      timeIdx: timeIndex,
+    });
     signal.addEventListener('abort', onAbort, { once: true });
     vscode.postMessage({
       type: 'sliceRequest',
@@ -1862,60 +1978,283 @@ function requestSliceFromHost(
       axis,
       index,
       factor,
-      timeIdx,
+      timeIdx: timeIndex,
+      transport: HOST_SLICE_TRANSPORT,
+      supportsGzip: hostSliceGzipSupported,
+      managedPrefetch: true,
+      prefetch: false,
     });
   });
 }
 
-function handleSliceResponse(msg: {
+function sendHostSlicePrefetch(axis: Axis, index: number, factor: number): void {
+  if (!hostSliceMode || !hostSliceEntryId) return;
+  const key = hostSliceCacheKey(axis, index, factor);
+  if (hostSliceCache.has(key) || hostPrefetchInflight.has(key)) return;
+  const requestId = ++hostSliceSeq;
+  const timer = window.setTimeout(() => {
+    // No reply inside the foreground window: drop it from the in-flight set so
+    // a later wheel tick can retry, and ask the host to stop working on it.
+    hostPrefetchInflight.delete(key);
+    cancelHostSliceRequest(requestId);
+  }, HOST_SLICE_TIMEOUT_MS);
+  hostPrefetchInflight.set(key, { requestId, axis, index, factor, timer });
+  vscode.postMessage({
+    type: 'sliceRequest',
+    requestId,
+    entryId: hostSliceEntryId,
+    webviewId: currentWebviewId,
+    axis,
+    index,
+    factor,
+    timeIdx,
+    transport: HOST_SLICE_TRANSPORT,
+    supportsGzip: hostSliceGzipSupported,
+    managedPrefetch: true,
+    prefetch: true,
+  });
+}
+
+/**
+ * Pull a small direction-aware window ahead of the user. The plan is bounded by
+ * measured bandwidth (so a 300 ms RTT link does not queue 8 MB of planes) and
+ * is scheduled one frame after the visible plane so it never delays the target.
+ */
+function scheduleHostSlicePrefetch(axis: Axis, index: number, factor: number): void {
+  if (!hostSliceMode || !header || hostSliceSlow[axis]) return;
+  // Until a real host response says otherwise, assume a gzip coronal/sagittal
+  // plane may need a full-stream scan. A preview-cache hit must not unlock
+  // prefetch for expensive neighbours it never paid for.
+  if (isGzip && axis !== 'axial' && !hostSliceSlowKnown[axis]) return;
+  const previous = hostPrefetchLastIndex[axis];
+  const previousDirection = hostPrefetchDirection[axis];
+  let direction: 1 | -1 = previousDirection ?? 1;
+  if (previous !== undefined && index !== previous) direction = index > previous ? 1 : -1;
+  hostPrefetchLastIndex[axis] = index;
+  hostPrefetchDirection[axis] = direction;
+
+  // Drop every in-flight prefetch that is no longer ahead of the new position.
+  // This covers both a reversal and a fast jump that overtakes the window.
+  for (const [key, entry] of hostPrefetchInflight) {
+    if (entry.axis !== axis) continue;
+    if ((entry.index - index) * direction > 0) continue;
+    window.clearTimeout(entry.timer);
+    hostPrefetchInflight.delete(key);
+    cancelHostSliceRequest(entry.requestId);
+  }
+
+  const existing = hostPrefetchTimers.get(axis);
+  if (existing !== undefined) window.clearTimeout(existing);
+  const timer = window.setTimeout(() => {
+    hostPrefetchTimers.delete(axis);
+    if (!hostSliceMode || !header || sliceIdx[axis] !== index) return;
+    const effectiveFactor = Math.max(1, Math.floor(factor) || 1);
+    const geometry = getAxisGeometry(axis);
+    const planeW = Math.max(1, Math.ceil(geometry.width / effectiveFactor));
+    const planeH = Math.max(1, Math.ceil(geometry.height / effectiveFactor));
+    const planeBytes = planeW * planeH * 4;
+    const quality = bandwidthEstimator.qualityLevel;
+    const maxCount = quality === 'low' ? 1 : quality === 'high' ? 4 : 3;
+    // Aim at roughly 150 ms of link time, with a floor that still lets a
+    // single 512² int16 plane through on a slow connection.
+    const byteBudget = Math.max(1536 * 1024, Math.min(6 * 1024 * 1024, (bandwidthEstimator.estimatedBps / 8) * 0.15));
+    // A resident higher-resolution plane is usable for this request (see the
+    // fallback in requestSliceFromHost), so it also satisfies prefetch.
+    const usableFactors = [...new Set([1, 2, 4, effectiveFactor])].filter((f) => f <= effectiveFactor);
+    const resident = (candidate: number) =>
+      usableFactors.some((f) => hostSliceCache.has(hostSliceCacheKey(axis, candidate, f)));
+    const inflight = (candidate: number) =>
+      usableFactors.some((f) => hostPrefetchInflight.has(hostSliceCacheKey(axis, candidate, f)));
+    const plan = planHostPrefetch({
+      index,
+      direction,
+      maxIndex: geometry.maxIndex,
+      maxCount,
+      planeBytes,
+      byteBudget,
+      isCached: resident,
+      isInflight: inflight,
+    });
+    for (const candidate of plan) sendHostSlicePrefetch(axis, candidate, effectiveFactor);
+  }, 24);
+  hostPrefetchTimers.set(axis, timer);
+}
+
+async function handleSliceResponse(msg: {
   requestId?: number;
+  entryId?: string;
   axis?: Axis;
   index?: number;
   factor?: number;
+  timeIdx?: number;
   width?: number;
   height?: number;
   data?: ArrayBuffer | ArrayBufferView | number[];
   error?: string;
-}): void {
+  prefetch?: boolean;
+  gzip?: boolean;
+  sliceFormat?: 'raw' | 'f32';
+  dtype?: number;
+  slope?: number;
+  inter?: number;
+  wireBytes?: number;
+  slow?: boolean;
+}): Promise<void> {
   const requestId = Number(msg.requestId) || 0;
   const pending = hostSlicePending.get(requestId);
-  if (!pending) return;
-  hostSlicePending.delete(requestId);
-  clearTimeout(pending.timer);
+  const responseEntry = String(msg.entryId || hostSliceEntryId);
+  const axis: Axis = msg.axis === 'coronal' || msg.axis === 'sagittal' ? msg.axis : 'axial';
+  const index = Math.max(0, Number(msg.index) || 0);
+  const factor = Math.max(1, Number(msg.factor) || 1);
+  const responseTimeIdx = Math.max(0, Number(msg.timeIdx) || 0);
+  const responseKey = hostSliceKey({
+    entryId: responseEntry,
+    axis,
+    index,
+    factor,
+    timeIdx: responseTimeIdx,
+  });
+
+  const dropPrefetch = () => {
+    const entry = hostPrefetchInflight.get(responseKey);
+    if (!entry) return;
+    window.clearTimeout(entry.timer);
+    hostPrefetchInflight.delete(responseKey);
+  };
+
   if (msg.error) {
-    pending.reject(new Error(msg.error));
+    if (pending) {
+      hostSlicePending.delete(requestId);
+      pending.cleanup();
+      pending.reject(new Error(msg.error));
+    }
+    dropPrefetch();
     return;
   }
-  const raw = msg.data;
-  let data: Float32Array;
-  if (raw instanceof ArrayBuffer) {
-    data = new Float32Array(raw);
-  } else if (ArrayBuffer.isView(raw)) {
-    data = new Float32Array(raw.buffer, raw.byteOffset, Math.floor(raw.byteLength / 4));
-  } else if (Array.isArray(raw)) {
-    data = new Float32Array(raw);
-  } else {
-    pending.reject(new Error('malformed host slice response'));
+
+  let payload: HostSlicePayload;
+  try {
+    payload = await decodeHostSliceMessage(msg);
+  } catch (err) {
+    if (pending) {
+      hostSlicePending.delete(requestId);
+      pending.cleanup();
+      pending.reject(err);
+    }
+    dropPrefetch();
     return;
   }
+
+  if (
+    pending &&
+    (pending.axis !== axis ||
+      pending.index !== index ||
+      pending.factor !== factor ||
+      pending.timeIdx !== responseTimeIdx)
+  ) {
+    hostSlicePending.delete(requestId);
+    pending.cleanup();
+    pending.reject(new Error('host slice response does not match its request'));
+    dropPrefetch();
+    return;
+  }
+
+  // A late plane for a superseded image must not enter the new image's cache.
+  if (responseEntry === hostSliceEntryId) {
+    hostSliceCache.set(responseKey, {
+      data: payload.data,
+      width: payload.width,
+      height: payload.height,
+      factor: payload.factor,
+      slow: !!msg.slow,
+    });
+  }
+  dropPrefetch();
+
+  if (!pending) {
+    // Prefetch replies (or a target whose caller already timed out) are useful
+    // in the cache above but have nobody to resolve.
+    return;
+  }
+  hostSlicePending.delete(requestId);
+  pending.cleanup();
   pending.resolve({
     type: 'slice',
-    axis: msg.axis || 'axial',
-    index: Number(msg.index) || 0,
-    factor: Number(msg.factor) || 1,
-    width: Number(msg.width) || 0,
-    height: Number(msg.height) || 0,
-    data,
+    axis,
+    index,
+    factor: payload.factor,
+    width: payload.width,
+    height: payload.height,
+    data: payload.data,
+    wireBytes: Number(msg.wireBytes) || payload.data.byteLength,
+    slow: !!msg.slow,
   });
 }
 
 function resetHostSlicePending(): void {
-  // Abandoned, not failed: a new image or load path superseded them.
-  for (const [, pending] of hostSlicePending) {
-    clearTimeout(pending.timer);
+  // Abandoned, not failed: a new image or load path superseded them. The host
+  // must be told as well, or it keeps extracting a plane nobody will render.
+  for (const [requestId, pending] of hostSlicePending) {
+    pending.cleanup();
+    cancelHostSliceRequest(requestId);
     pending.reject(makeAbortError());
   }
   hostSlicePending.clear();
+}
+
+/** Drop every client-side relay artefact when a new image/transport starts. */
+function resetHostSliceState(): void {
+  for (const [, timer] of hostPrefetchTimers) window.clearTimeout(timer);
+  hostPrefetchTimers.clear();
+  for (const [key, entry] of hostPrefetchInflight) {
+    window.clearTimeout(entry.timer);
+    cancelHostSliceRequest(entry.requestId);
+    hostPrefetchInflight.delete(key);
+  }
+  hostSliceCache.clear();
+  for (const axis of ['axial', 'coronal', 'sagittal'] as Axis[]) {
+    delete hostPrefetchLastIndex[axis];
+    delete hostPrefetchDirection[axis];
+    delete hostSliceSlow[axis];
+    delete hostSliceSlowKnown[axis];
+  }
+  resetHostSlicePending();
+}
+
+/**
+ * Seed the relay cache with the planes the first preview already paid for, so
+ * the first wheel tick around the initial slice is a local hit.
+ */
+function seedHostSliceCacheFromPreview(msg: PreviewData, opts?: { axialOnly?: boolean }): void {
+  if (!hostSliceMode || !hostSliceEntryId || !msg.header || !msg.sliceIdx) return;
+  const hdr = msg.header;
+  // Progressive orthogonal frames fill coronal/sagittal rows only up to the
+  // scanned z, so those planes are partial until the scan finishes. Seeding one
+  // would make a later exact-index request return an incomplete image. The
+  // axial plane is always complete; only it is safe to seed from progress.
+  const planes: Array<{ axis: Axis; data: Float32Array; width: number; height: number }> = [
+    { axis: 'axial', data: toFloat32Array(msg.axialSlice, 'axial', msg), width: hdr.nx, height: hdr.ny },
+  ];
+  if (!opts?.axialOnly) {
+    planes.push(
+      { axis: 'coronal', data: toFloat32Array(msg.coronalSlice, 'coronal', msg), width: hdr.nx, height: hdr.nz },
+      { axis: 'sagittal', data: toFloat32Array(msg.sagittalSlice, 'sagittal', msg), width: hdr.ny, height: hdr.nz },
+    );
+  }
+  for (const plane of planes) {
+    if (!plane.data.length || plane.data.length !== plane.width * plane.height) continue;
+    if (!sliceHasSignal(plane.data)) continue;
+    const index = Number(msg.sliceIdx[plane.axis]);
+    if (!Number.isFinite(index)) continue;
+    // Previews are always extracted for the first timepoint. Do not key them
+    // under a timepoint the user may have selected while the scan was running.
+    hostSliceCache.set(hostSliceCacheKey(plane.axis, index, 1, 0), {
+      data: plane.data,
+      width: plane.width,
+      height: plane.height,
+      factor: 1,
+    });
+  }
 }
 
 async function requestSliceFrame(axis: Axis, factor = 1): Promise<void> {
@@ -1929,9 +2268,11 @@ async function requestSliceFrame(axis: Axis, factor = 1): Promise<void> {
 
   const geometry = getAxisGeometry(axis);
   const requestedIndex = sliceIdx[axis];
+  const requestedTimeIdx = timeIdx;
+  const requestStartedAt = performance.now();
   try {
     const response = hostSliceMode
-      ? await requestSliceFromHost(axis, factor, requestedIndex, signal)
+      ? await requestSliceFromHost(axis, factor, requestedIndex, signal, requestedTimeIdx)
       : await (
           await getSlicePool()
         ).dispatch<{
@@ -1942,6 +2283,8 @@ async function requestSliceFrame(axis: Axis, factor = 1): Promise<void> {
           width: number;
           height: number;
           data: Float32Array;
+          wireBytes?: number;
+          slow?: boolean;
         }>({
           type: 'fetchSlice',
           url: fileUrl,
@@ -1951,7 +2294,7 @@ async function requestSliceFrame(axis: Axis, factor = 1): Promise<void> {
           factor,
           prefetch: slicePrefetchCount(),
           maxIndex: geometry.maxIndex,
-          timeIdx,
+          timeIdx: requestedTimeIdx,
           signal,
         });
     if (signal.aborted) return;
@@ -1968,6 +2311,23 @@ async function requestSliceFrame(axis: Axis, factor = 1): Promise<void> {
       response.height || geometry.height,
       response.factor,
     );
+    if (hostSliceMode) {
+      // Host-relayed planes bypass the slice worker, so this is the only place
+      // that can teach the bandwidth estimator how fast the relay really is.
+      // Cache hits are excluded: they say nothing about the tunnel.
+      const fromCache = 'fromCache' in response && !!response.fromCache;
+      if (!fromCache) {
+        const bytes =
+          response.wireBytes ?? (response.width || geometry.width) * (response.height || geometry.height) * 4;
+        bandwidthEstimator.addSample(bytes, Math.max(1, performance.now() - requestStartedAt));
+        hostSliceSlow[axis] = !!response.slow;
+        hostSliceSlowKnown[axis] = true;
+      }
+      // Never prefetch a plane the host can only produce by scanning the whole
+      // gzip stream: that would turn one wheel tick into several full scans.
+      const unknownSlow = isGzip && axis !== 'axial' && !hostSliceSlowKnown[axis];
+      if (!unknownSlow && !hostSliceSlow[axis]) scheduleHostSlicePrefetch(axis, response.index, factor);
+    }
   } catch (err) {
     if (isAbortError(err)) return;
     sliceDiag(
@@ -4177,14 +4537,25 @@ window.addEventListener('message', async (e) => {
   const msg = e.data;
 
   if (msg.type === 'sliceResponse') {
-    handleSliceResponse(msg);
+    void handleSliceResponse(msg).catch((err) => {
+      // decodeHostSliceMessage handles expected failures; this is the last
+      // line of defence so a malformed reply cannot leave a wheel request
+      // pending until its timeout.
+      const requestId = Number(msg.requestId) || 0;
+      const pending = hostSlicePending.get(requestId);
+      if (!pending) return;
+      hostSlicePending.delete(requestId);
+      pending.cleanup();
+      pending.reject(err);
+    });
     return;
   }
 
   if (msg.type === 'newImage') {
+    resetHostSliceState();
+    remoteOrthoSeq = 0;
     hostSliceMode = false;
     hostSliceEntryId = '';
-    resetHostSlicePending();
     currentLoadId = msg.loadId || currentLoadId;
     const target = msg.directUrl || msg.fileUrl;
     injectPreconnectHint(target);
@@ -4224,9 +4595,10 @@ window.addEventListener('message', async (e) => {
     // Worker streams the forwarded URL — full tunnel bandwidth, overlapping
     // decompression, early preview — instead of one postMessage per chunk.
     directPreviewReceived = true;
+    resetHostSliceState();
+    remoteOrthoSeq = 0;
     hostSliceMode = false;
     hostSliceEntryId = '';
-    resetHostSlicePending();
     if (directPreviewTimer) {
       window.clearTimeout(directPreviewTimer);
       directPreviewTimer = null;
@@ -4316,9 +4688,12 @@ window.addEventListener('message', async (e) => {
   }
 
   if (msg.type === 'remoteSliceMode') {
+    resetHostSliceState();
+    remoteOrthoSeq = 0;
     remotePreviewStartedAt = Date.now();
     remotePreviewToken = msg.validationToken || '';
-    currentLoadId = msg.loadId || currentLoadId;
+    const dispatchLoadId = msg.loadId || currentLoadId;
+    currentLoadId = dispatchLoadId;
     // Large Remote-SSH files: preview pixels come from the remote disk;
     // scrolling uses /slice. The compressed object is not pulled across
     // the tunnel.
@@ -4328,6 +4703,36 @@ window.addEventListener('message', async (e) => {
       directPreviewTimer = null;
     }
 
+    // Compact first image: one gzipped binary frame instead of three Float32
+    // planes cloned through the extension host. Decode before the branch that
+    // decides between the ready preview and the preview fetch fallback.
+    if (msg.previewFrame) {
+      try {
+        const decoded = await decodePreviewFrame(msg.previewFrame, !!msg.previewFrameGzip);
+        msg.header = decoded.header;
+        msg.globalMin = decoded.globalMin;
+        msg.globalMax = decoded.globalMax;
+        msg.slope = decoded.slope;
+        msg.inter = decoded.inter;
+        msg.sliceIdx = decoded.sliceIdx;
+        msg.axialSlice = toFloat32Array(decoded.slices?.axial, 'axial', decoded);
+        msg.coronalSlice = toFloat32Array(decoded.slices?.coronal, 'coronal', decoded);
+        msg.sagittalSlice = toFloat32Array(decoded.slices?.sagittal, 'sagittal', decoded);
+        // Decoding is async (gzip). A new dispatch may have replaced this load
+        // while it ran; never let the stale branch clobber its transport.
+        if (dispatchLoadId !== currentLoadId) return;
+      } catch (err) {
+        if (dispatchLoadId !== currentLoadId) return;
+        vscode.postMessage({
+          type: 'remoteHttpFallback',
+          webviewId: currentWebviewId,
+          loadId: dispatchLoadId,
+          reason: `preview frame decode failed: ${errorMessage(err)}`,
+        });
+        return;
+      }
+    }
+
     fileUrl = msg.url;
     directUrl = '';
     fileName = msg.fileName || fileName;
@@ -4335,7 +4740,6 @@ window.addEventListener('message', async (e) => {
     // the port-forward accepting connections.
     hostSliceMode = !!msg.hostSlices && !!msg.entryId;
     hostSliceEntryId = hostSliceMode ? String(msg.entryId) : '';
-    resetHostSlicePending();
     // Keep the compressed flag truthful instead of assuming raw: formats the
     // host already parsed (npz/npy/...) arrive as raw voxels, while .nii.gz
     // stays compressed for the gzip-aware paths.
@@ -4377,6 +4781,7 @@ window.addEventListener('message', async (e) => {
     }
 
     if (msg.header) {
+      seedHostSliceCacheFromPreview(msg);
       showPartialPreviewFromMessage(msg, { fetchMissingSlices: true });
       maybeScheduleFullVolume(0);
     } else {
@@ -4417,6 +4822,34 @@ window.addEventListener('message', async (e) => {
   }
 
   if (msg.type === 'previewOrtho') {
+    // Reject frames from a superseded load before their sequence number can
+    // advance the guard for the new one.
+    if (msg.url && msg.url !== fileUrl) return;
+    if (msg.validationToken && msg.validationToken !== remotePreviewToken) return;
+    const previewSeq = Number(msg.previewSeq) || 0;
+    if (previewSeq) {
+      if (previewSeq < remoteOrthoSeq) return;
+      remoteOrthoSeq = previewSeq;
+    }
+    if (msg.previewFrame) {
+      try {
+        const decoded = await decodePreviewFrame(msg.previewFrame, !!msg.previewFrameGzip);
+        msg.header = decoded.header;
+        msg.globalMin = decoded.globalMin;
+        msg.globalMax = decoded.globalMax;
+        msg.slope = decoded.slope;
+        msg.inter = decoded.inter;
+        msg.sliceIdx = decoded.sliceIdx;
+        msg.axialSlice = toFloat32Array(decoded.slices?.axial, 'axial', decoded);
+        msg.coronalSlice = toFloat32Array(decoded.slices?.coronal, 'coronal', decoded);
+        msg.sagittalSlice = toFloat32Array(decoded.slices?.sagittal, 'sagittal', decoded);
+        if (previewSeq && previewSeq < remoteOrthoSeq) return;
+      } catch {
+        // A later slice fetch or the next ortho frame will fill the views.
+        return;
+      }
+    }
+    seedHostSliceCacheFromPreview(msg, { axialOnly: true });
     applyRemoteOrthoPreview(msg);
     return;
   }
@@ -4495,9 +4928,10 @@ window.addEventListener('message', async (e) => {
   currentLoadId = msg.loadId || '';
   // A new dispatch (local file, or a non-slice remote path) must not inherit
   // the previous image's host-relay routing.
+  resetHostSliceState();
+  remoteOrthoSeq = 0;
   hostSliceMode = false;
   hostSliceEntryId = '';
-  resetHostSlicePending();
   const targetUrl = directUrl || fileUrl;
   injectPreconnectHint(targetUrl);
   void warmupConnection(targetUrl);
@@ -4760,11 +5194,18 @@ function showPartialPreviewFromMessage(msg: PreviewData, opts?: { fetchMissingSl
   if (deferFullVolume) {
     showSliceModeBadge();
     if (opts?.fetchMissingSlices) {
-      const missing: Axis[] = [];
-      if (!currentSlices.coronal) missing.push('coronal');
-      if (!currentSlices.sagittal) missing.push('sagittal');
-      if (missing.length > 0) {
-        void refreshSlices(missing, false).catch(() => {});
+      // Host-relayed gzip slice mode fills coronal/sagittal from the scan's
+      // progressive previewOrtho frames. Asking immediately would queue two
+      // host requests behind the full gzip scan (handleSlice waits for the
+      // seekable cache) and duplicate that preview.
+      const awaitOrthoPreview = typeof hostSliceMode !== 'undefined' && hostSliceMode && isGzip;
+      if (!awaitOrthoPreview) {
+        const missing: Axis[] = [];
+        if (!currentSlices.coronal) missing.push('coronal');
+        if (!currentSlices.sagittal) missing.push('sagittal');
+        if (missing.length > 0) {
+          void refreshSlices(missing, false).catch(() => {});
+        }
       }
     }
   }
@@ -5319,9 +5760,9 @@ function handleCachedVolume(msg: CachedVolumeMessage): void {
   // instead of jumping to the message's defaults.
   const wasSliceRelay = hostSliceMode;
   if (hostSliceMode) {
+    resetHostSliceState();
     hostSliceMode = false;
     hostSliceEntryId = '';
-    resetHostSlicePending();
   }
   deferFullVolume = false;
   const wasPartialPreview = !wasSliceRelay && sliceIdx.axial === 0 && header && header.nz > 1;

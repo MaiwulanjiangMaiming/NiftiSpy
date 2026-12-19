@@ -13,7 +13,7 @@
 
 </div>
 
-Open NIfTI, NumPy, NRRD, MetaImage, MRC, DICOM and FreeSurfer volumes directly inside VS Code. The extension is optimized for both local files and VS Code Remote / SSH workflows, with fast preview-first loading, worker-based decoding, slice-on-demand fetches, and optional native acceleration.
+Open NIfTI, NumPy, NRRD, MetaImage, MRC, DICOM and FreeSurfer volumes directly inside VS Code. The extension is optimized for both local files and VS Code Remote / SSH workflows, with fast preview-first loading, worker-based decoding, slice-on-demand fetches, a client-side slice cache with predictive prefetch, and optional native acceleration.
 
 ## Highlights
 
@@ -21,6 +21,8 @@ Open NIfTI, NumPy, NRRD, MetaImage, MRC, DICOM and FreeSurfer volumes directly i
 - Axial, coronal, sagittal, and 3D MIP views (grab-to-rotate virtual trackball)
 - Intensity-based image registration (To MNI / Align to reference) with resolution-preserving overlay & side-by-side compare
 - Remote-friendly loading through a local proxy
+- Remote slice transport v2: native int8/int16 planes plus gzip on the tunnel, client LRU cache, and direction-aware prefetch with stale-request cancellation
+- Gzipped binary preview frames for faster first images on slow links
 - Debounced full-volume loading to avoid slowdowns during rapid switching
 - Canvas-first rendering for broad compatibility, with WebGL fast paths
 - HTTP/1.1 local proxy with concurrent range-request slice fetching
@@ -155,7 +157,17 @@ NiftiSpy uses a preview-first pipeline so large images become viewable quickly b
 4. Full-volume loading runs in workers and is debounced during rapid image switching.
 5. Slice requests, cached volumes, and cleanup logic reduce repeated decode and transfer cost.
 
-For Remote-SSH `.nii.gz` files, version 3.0.1 builds a seekable cache on the remote host in one streaming decompression pass. Later slices read from that cache; only the requested plane crosses the tunnel. Server-side downsampling reduces interactive slice payloads, and gzip transport compresses the Float32 values losslessly. Full-resolution source volumes retain their original data.
+For Remote-SSH `.nii.gz` files, the host builds a seekable cache in one streaming decompression pass. Later slices read from that cache; only the requested plane crosses the tunnel. Server-side downsampling reduces interactive slice payloads. Full-resolution source volumes retain their original data.
+
+Version 3.1.0 upgrades the Remote-SSH slice relay itself:
+
+- **Native planes instead of expanded Float32.** The host asks the proxy for the native int8/int16 plane and gzips it for the tunnel (2–4× fewer bytes than Float32 before compression; the proxy only keeps the compressed body when it is smaller). The webview inflates and expands it with `decodeRawSlice`. Float32 sources still fall back to gzipped Float32.
+- **Client-side LRU cache.** Recently displayed planes are kept in the webview, so scrolling back and the full-resolution upgrade after a scroll burst hit memory instead of another SSH round trip. The cache is bounded by decoded bytes and entries, is cleared when the image/transport changes, and is seeded with the planes the initial preview already downloaded.
+- **Direction-aware predictive prefetch.** After the visible plane resolves, the viewer plans a nearest-first window ahead of the wheel using the measured link budget (roughly 150 ms of bandwidth, capped at 4 planes). A reversal or a jump cancels prefetches that are no longer ahead. The host aborts the corresponding loopback request, and the proxy's response-close hook stops the extraction.
+- **Explicit cancellation.** Every relay request carries an id; superseded wheel ticks send `sliceCancel`, so a fast scroll no longer leaves the remote host decompressing planes nobody will render.
+- **Compressed first preview.** The initial preview is encoded once into the same binary frame format `/preview-bin` uses, gzipped at level 1, and decoded on the webview's stream thread pool. The frame is sent only when compression actually saves at least 8%; small frames stay raw.
+
+These are local measurements of the production proxy/relay pipeline plus an explicit link model, not a live SSH capture. On a synthetic 512×512×96 int16 volume, one center axial plane is 1024 KB as Float32, 512 KB as native int16, and 216 KB as native int16 + gzip. At 60 ms RTT and 20 Mbps, the modeled per-plane latency drops from 460 ms to 144 ms; the first preview frame drops from 5.6 MB of Float32 planes to 392 KB. Run `npm run bench:slice -- 512 96 60 20` to reproduce the numbers for another link.
 
 The first preview skips uniform background planes, then advances to the center plane and complete orthogonal views. Verified center previews and coarse volumes are persisted for repeat opens. Background previews stop changing the view after the user scrolls.
 
@@ -164,14 +176,18 @@ The first preview skips uniform background planes, then advances to the center p
 
 Run `npm run bench:host -- 256 512` to profile a synthetic 256 MiB volume through the production host implementation. Reports include useful first preview, complete orthogonal preview, warm reopen, slice bytes, compression and server timings. These local measurements exclude actual SSH latency and bandwidth.
 
+Run `npm run bench:slice -- 512 96 60 20` to profile the remote slice transport on a synthetic 512×512×96 int16 volume with a 60 ms RTT / 20 Mbps link model. It reports native, Float32, and gzip wire sizes, host-side relay time, the gzipped preview frame size, and projected per-slice latency with and without two-plane prefetch.
+
 
 ## Architecture
 
 ```text
 VS Code Extension Host
   ├── extension.ts
-  ├── NiiEditorProvider.ts
+  ├── NiiEditorProvider.ts      (slice relay + request cancellation)
   ├── VolumeCache.ts
+  ├── proxy/hostRelay.ts        (keep-alive relay, raw/gzip envelopes)
+  ├── proxy/previewTransport.ts (compressed preview frames)
   └── LocalFileProxy.ts
         ├── /header
         ├── /preview
@@ -180,7 +196,8 @@ VS Code Extension Host
         └── /file
 
 Webview
-  ├── viewer.ts
+  ├── viewer.ts                 (slice state, cache, prefetch, rendering)
+  ├── viewer/hostSlices.ts      (LRU + prefetch planner + wire decoder)
   ├── worker.ts
   └── nii-parser.ts
 
@@ -230,6 +247,7 @@ npm test
 npm run bench:load
 npm run bench:multi
 npm run bench:remote
+npm run bench:slice -- 512 96 60 20
 ```
 
 ### Package
@@ -246,7 +264,7 @@ npm run package
 
 ## Version
 
-- Current release: `2.3.2`
+- Current release: `3.1.0`
 
 For release notes, see [CHANGELOG.md](CHANGELOG.md).
 

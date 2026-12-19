@@ -3,14 +3,14 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const Module = require('node:module');
 const esbuild = require('esbuild');
-const { gzipSync } = require('node:zlib');
+const { gzipSync, gunzipSync } = require('node:zlib');
 
 let ready;
 async function load() {
   return ready ||= (async () => {
     const root = path.join(__dirname, '..');
     const built = await esbuild.build({
-      stdin: { contents: `export { TransferEngine } from './webview/worker/transfer'; export { LocalVolumeLoader } from './src/editor/localLoader'; export { shouldUseSliceMode } from './src/remoteEnv';`, resolveDir: root, loader: 'ts' },
+      stdin: { contents: `export { TransferEngine } from './webview/worker/transfer'; export { LocalVolumeLoader } from './src/editor/localLoader'; export { decodePreviewBinary } from './webview/viewer/previewCodec'; export { shouldUseSliceMode } from './src/remoteEnv';`, resolveDir: root, loader: 'ts' },
       bundle: true, platform: 'node', format: 'cjs', write: false,
       plugins: [{ name: 'ssh-boundary', setup(build) {
         build.onResolve({ filter: /^vscode$/ }, () => ({ path: 'vscode', namespace: 'stub' }));
@@ -93,7 +93,7 @@ for (const noisy of [false, true]) {
 }
 
 test('a highly compressed remote gzip volume gets a host preview instead of a preview-less full download', async () => {
-  const { LocalVolumeLoader } = await load();
+  const { LocalVolumeLoader, decodePreviewBinary } = await load();
   const { compressed } = fixture(), messages = [];
   const proxy = {
     registerFile: () => 'http://localhost/file/1', startGzipIndex() {}, whenGzipIndexReady: async () => null,
@@ -105,7 +105,15 @@ test('a highly compressed remote gzip volume gets a host preview instead of a pr
   const ok = await new LocalVolumeLoader(host).tryRemoteSshHttpLoad({ postMessage: async m => { messages.push(m); return true; } }, 'wv', 'load', uri, uri.fsPath, compressed.length, 'v1', new AbortController().signal);
   assert.equal(ok, true);
   assert.equal(messages[0].type, 'remoteSliceMode', 'compressed byte size must not suppress the first host preview');
-  assert.ok(messages[0].axialSlice.length > 0);
+  assert.ok(messages[0].previewFrame, 'the first image travels as one binary frame');
+  const frame = messages[0].previewFrameGzip
+    ? gunzipSync(Buffer.from(messages[0].previewFrame))
+    : Buffer.from(messages[0].previewFrame);
+  const decoded = decodePreviewBinary(
+    frame.buffer.slice(frame.byteOffset, frame.byteOffset + frame.byteLength),
+  );
+  assert.ok(decoded.slices.axial.length > 0);
+  assert.equal(decoded.header.nx, 64);
 });
 
 function transferHost() {

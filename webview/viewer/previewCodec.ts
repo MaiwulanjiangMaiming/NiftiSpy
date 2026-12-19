@@ -6,6 +6,7 @@
  * plain number arrays) into Float32Array slices and voxel statistics.
  */
 import type { NiiHeader } from '../../src/nifti/headerParser';
+import { inflateGzipSlice } from './hostSlices';
 
 export type MessageSlices = Record<string, ArrayBuffer | ArrayBufferView | number[]>;
 
@@ -45,6 +46,16 @@ export function toPreviewSlice(value: unknown): Float32Array {
   if (ArrayBuffer.isView(value)) return new Float32Array(value.buffer, value.byteOffset, value.byteLength / 4);
   if (Array.isArray(value)) return new Float32Array(value);
   return new Float32Array(0);
+}
+
+/**
+ * Decode the Remote-SSH preview frame: an optional gzip envelope around the
+ * same binary layout `/preview-bin` serves. The gzip step runs on Chromium's
+ * stream thread pool, so a multi-megabyte preview does not block rendering.
+ */
+export async function decodePreviewFrame(data: ArrayBuffer, gzip: boolean): Promise<PreviewData> {
+  const frame = gzip ? await inflateGzipSlice(data) : data;
+  return decodePreviewBinary(frame);
 }
 
 export function decodePreviewBinary(buffer: ArrayBuffer): PreviewData {

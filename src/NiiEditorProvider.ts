@@ -2,8 +2,9 @@ import * as vscode from 'vscode';
 import * as path from 'path';
 import * as fs from 'fs';
 import * as os from 'os';
-import * as http from 'http';
 import { LocalFileProxy } from './LocalFileProxy';
+import { disposeHostSliceAgent, fetchHostSlice } from './proxy/hostRelay';
+import { encodePreviewFrame } from './proxy/previewTransport';
 import { LoadQueue } from './editor/loadQueue';
 import { computeVoxelStats } from './editor/stats';
 import { buildViewerHtml } from './editor/html';
@@ -17,7 +18,7 @@ import { removeTempVolumes } from './formats/header';
 import type { ParsedVolume, VolumeFormat } from './formats/types';
 import { isWanRemote, shouldUseSliceMode } from './remoteEnv';
 import { resolveAnalyzePair, isAnalyzeHeaderPath } from './io/analyzePair';
-import { errorMessage } from './errors';
+import { errorMessage, isAbortError } from './errors';
 
 interface PerfTiming {
   fsToFirstData?: number;
@@ -215,14 +216,23 @@ export class NiiEditorProvider implements vscode.CustomReadonlyEditorProvider {
     }
   }
 
+  /** Per-request abort handles for the Remote-SSH host slice relay. */
+  private readonly hostSliceCancels = new Map<string, AbortController>();
+  private sliceRelayLogs = 0;
+
   /**
    * Serve one Remote-SSH slice over the host's own loopback proxy.
    *
    * The webview used to fetch the port-forwarded URL directly. In practice the
-   * forward can take tens of seconds to accept connections (or be refused),
-   * so the wheel changed sliceIdx while nothing came back. The host always
-   * reaches 127.0.0.1, and the payload is one plane (a few hundred KB), so
-   * relaying it through postMessage costs little.
+   * forward can take tens of seconds to accept connections (or be refused), so
+   * the wheel changed sliceIdx while nothing came back. The host always
+   * reaches 127.0.0.1, and one plane is small enough to relay via postMessage.
+   *
+   * Transport v2 returns the proxy's native 8/16-bit plane (usually gzipped)
+   * instead of expanding it to Float32 here. That halves or quarters the bytes
+   * crossing the tunnel and lets the webview decode without another host copy.
+   * Requests carry an explicit id so a stale wheel tick can cancel the remote
+   * extraction before it burns CPU or bandwidth.
    */
   private async handleHostSliceRequest(
     msg: {
@@ -232,8 +242,13 @@ export class NiiEditorProvider implements vscode.CustomReadonlyEditorProvider {
       index?: number;
       factor?: number;
       timeIdx?: number;
+      transport?: number;
+      supportsGzip?: boolean;
+      prefetch?: boolean;
+      managedPrefetch?: boolean;
     },
     webview: vscode.Webview,
+    webviewId: string,
   ): Promise<void> {
     const requestId = Number(msg.requestId) || 0;
     const entryId = String(msg.entryId || '');
@@ -241,6 +256,14 @@ export class NiiEditorProvider implements vscode.CustomReadonlyEditorProvider {
     const index = Math.max(0, Math.floor(Number(msg.index) || 0));
     const factor = Math.max(1, Math.min(32, Math.floor(Number(msg.factor) || 1)));
     const timeIdx = Math.max(0, Math.floor(Number(msg.timeIdx) || 0));
+    const transport = Math.max(1, Math.min(2, Math.floor(Number(msg.transport) || 1)));
+    const prefetch = !!msg.prefetch;
+    // A gzip source without the seekable disk cache can only answer a
+    // coronal/sagittal plane by inflating the whole stream. Report that so the
+    // webview does not prefetch several of those expensive planes.
+    const entry = this.proxy?.getEntry(entryId);
+    const entrySource = entry ? (entry.dataUri || entry.uri).toString() : '';
+    const slowCandidate = transport >= 2 && axis !== 'axial' && /\.gz(?:$|[?#])/i.test(entrySource);
 
     const reply = (payload: Record<string, unknown>) =>
       void webview.postMessage({ type: 'sliceResponse', requestId, axis, index, factor, ...payload });
@@ -251,90 +274,82 @@ export class NiiEditorProvider implements vscode.CustomReadonlyEditorProvider {
       return;
     }
 
-    const sliceUrl = `${base.replace(/\/file\/\d+$/, '/slice/' + entryId)}/${axis}/${index}?t=${timeIdx}&factor=${factor}&fmt=f32`;
-    const startedAt = Date.now();
+    // Legacy transport (v1) still asks for scaled Float32: it is the format
+    // older webviews validate with `body.length === width * height * 4`.
+    const query = `?t=${timeIdx}&factor=${factor}` + (transport >= 2 ? '' : '&fmt=f32');
+    const sliceUrl = `${base.replace(/\/file\/\d+$/, '/slice/' + entryId)}/${axis}/${index}${query}`;
+    const cancelKey = `${webviewId}:${requestId}`;
+    const controller = new AbortController();
+    if (requestId) this.hostSliceCancels.set(cancelKey, controller);
+    const startedAt = performance.now();
     try {
-      const { status, headers, body } = await new Promise<{
-        status: number;
-        headers: http.IncomingHttpHeaders;
-        body: Buffer;
-      }>((resolve, reject) => {
-        const req = http.get(sliceUrl, { timeout: 30_000 }, (res) => {
-          const chunks: Buffer[] = [];
-          res.on('data', (chunk: Buffer) => chunks.push(chunk));
-          res.on('end', () =>
-            resolve({ status: res.statusCode || 0, headers: res.headers, body: Buffer.concat(chunks) }),
-          );
-          res.on('error', reject);
-        });
-        req.on('timeout', () => {
-          req.destroy(new Error('host slice request timed out'));
-        });
-        req.on('error', reject);
+      const result = await fetchHostSlice(sliceUrl, {
+        acceptGzip: transport >= 2 && msg.supportsGzip !== false,
+        priority: prefetch ? 'background' : 'user',
+        timeoutMs: slowCandidate ? 120_000 : 30_000,
+        signal: controller.signal,
       });
-      if (status !== 200) {
-        reply({ error: `slice HTTP ${status}` });
-        return;
+
+      if (transport >= 2) {
+        reply({
+          width: result.width,
+          height: result.height,
+          factor: result.factor,
+          data: toStandaloneArrayBuffer(result.data),
+          sliceFormat: result.format,
+          dtype: result.dtype,
+          slope: result.slope,
+          inter: result.inter,
+          gzip: result.gzip,
+          entryId,
+          timeIdx,
+          prefetch,
+          transport,
+          wireBytes: result.encodedBytes,
+          serverTiming: result.serverTiming,
+          // Decide after the fetch: a scan that completed while this request
+          // waited may have produced the seekable disk cache, making the next
+          // planes cheap enough to prefetch.
+          slow: slowCandidate && !entry?.unpackPath,
+        });
+      } else {
+        if (result.format !== 'f32' || result.gzip) {
+          reply({ error: 'legacy slice relay received a non-Float32 payload' });
+          return;
+        }
+        reply({
+          width: result.width,
+          height: result.height,
+          data: toStandaloneArrayBuffer(result.data),
+        });
       }
-      const width = Number(headers['x-width']) || 0;
-      const height = Number(headers['x-height']) || 0;
-      if (!width || !height || body.length !== width * height * 4) {
-        reply({ error: `slice payload ${body.length}B does not match ${width}x${height} float32` });
-        return;
-      }
-      // Copy out of Node's pooled Buffer so the ArrayBuffer is exactly the
-      // plane and can be structured-cloned to the webview as-is.
-      const out = new Uint8Array(body.length);
-      out.set(body);
-      reply({ width, height, data: out.buffer });
-      this.sliceRelayLogs++;
-      if (this.sliceRelayLogs <= 3 || this.sliceRelayLogs % 50 === 0) {
-        this.logPerf(
-          `[host-slice] ${axis} idx=${index} f=${factor} ${width}x${height} ${body.length}B ${Date.now() - startedAt}ms (#${this.sliceRelayLogs})`,
-        );
-      }
-      if (factor === 1) {
-        this.scheduleHostSlicePrefetch(base, entryId, axis, index, timeIdx, factor);
+
+      if (!prefetch) {
+        this.sliceRelayLogs++;
+        if (this.sliceRelayLogs <= 3 || this.sliceRelayLogs % 50 === 0) {
+          const kb = (result.encodedBytes / 1024).toFixed(0);
+          this.logPerf(
+            `[host-slice] ${axis} idx=${index} f=${factor} ${result.width}x${result.height} ${result.format}${result.gzip ? '+gz' : ''} ${kb}KB ${(performance.now() - startedAt).toFixed(0)}ms (#${this.sliceRelayLogs})`,
+          );
+        }
       }
     } catch (err) {
+      // The webview cancels superseded requests explicitly; an AbortError is
+      // an expected outcome, not a load failure worth reporting.
+      if (isAbortError(err)) return;
       reply({ error: errorMessage(err) });
       this.logPerf(`[host-slice] ${axis} idx=${index} failed: ${errorMessage(err)}`);
+    } finally {
+      if (requestId && this.hostSliceCancels.get(cancelKey) === controller) {
+        this.hostSliceCancels.delete(cancelKey);
+      }
     }
   }
 
-  private sliceRelayLogs = 0;
-  private hostSlicePrefetchAt = new Map<string, number>();
-
-  /**
-   * Warm the proxy's slice cache for neighbouring planes so the next wheel
-   * step hits memory instead of the gzip index. Files above the full-volume
-   * relay cap stay in slice mode; this keeps their one-plane-per-step round
-   * trips from feeling like a slideshow.
-   */
-  private scheduleHostSlicePrefetch(
-    base: string,
-    entryId: string,
-    axis: string,
-    index: number,
-    timeIdx: number,
-    factor: number,
-  ): void {
-    const key = `${entryId}:${axis}`;
-    const now = Date.now();
-    if (now - (this.hostSlicePrefetchAt.get(key) || 0) < 400) return;
-    this.hostSlicePrefetchAt.set(key, now);
-    const sliceBase = base.replace(/\/file\/\d+$/, '/slice/' + entryId);
-    for (const delta of [-1, 1, 2]) {
-      const idx = index + delta;
-      if (idx < 0) continue;
-      const url = `${sliceBase}/${axis}/${idx}?t=${timeIdx}&factor=${factor}&fmt=f32`;
-      const req = http.get(url, { timeout: 15_000 }, (res) => {
-        res.resume();
-        res.on('end', () => {});
-      });
-      req.on('timeout', () => req.destroy());
-      req.on('error', () => {});
-    }
+  /** Abort one in-flight host relay request (stale wheel tick / prefetch). */
+  private cancelHostSlice(webviewId: string, requestId: number): void {
+    if (!requestId) return;
+    this.hostSliceCancels.get(`${webviewId}:${requestId}`)?.abort();
   }
 
   private handlePerfReport(msg: PerfReportMessage): void {
@@ -453,6 +468,9 @@ export class NiiEditorProvider implements vscode.CustomReadonlyEditorProvider {
       entry.abortController.abort();
     }
     this.activeWebviews.clear();
+    for (const [, controller] of this.hostSliceCancels) controller.abort();
+    this.hostSliceCancels.clear();
+    disposeHostSliceAgent();
     // Cancel all queued loads
     this.loadQueue.cancel('__all__');
     // Drop materialized parser scratch volumes
@@ -557,6 +575,12 @@ export class NiiEditorProvider implements vscode.CustomReadonlyEditorProvider {
 
     webviewPanel.onDidDispose(() => {
       abortController.abort();
+      for (const [key, controller] of this.hostSliceCancels) {
+        if (key.startsWith(`${webviewId}:`)) {
+          controller.abort();
+          this.hostSliceCancels.delete(key);
+        }
+      }
       this.loadQueue.cancel(webviewId);
       for (const [key, fb] of this.remoteHttpFallbacks) {
         if (fb.webview === webview) this.remoteHttpFallbacks.delete(key);
@@ -753,7 +777,9 @@ export class NiiEditorProvider implements vscode.CustomReadonlyEditorProvider {
         // path depends on VS Code's port forwarding (slow to come up, and
         // sometimes refused outright), which is why wheel scrolling appeared
         // dead until the forwarded URL finally answered.
-        await this.handleHostSliceRequest(msg, webview);
+        await this.handleHostSliceRequest(msg, webview, webviewId);
+      } else if (msg.type === 'sliceCancel') {
+        this.cancelHostSlice(String(msg.webviewId || webviewId), Number(msg.requestId) || 0);
       } else if (msg.type === 'perfReport') {
         this.handlePerfReport(msg);
       } else if (msg.type === 'selectImage') {
@@ -1099,6 +1125,16 @@ export class NiiEditorProvider implements vscode.CustomReadonlyEditorProvider {
         }
         if (signal.aborted) return true;
         const header = preview?.header || parsed.header;
+        const firstFrame = preview
+          ? await encodePreviewFrame(
+              preview.header,
+              preview.slices,
+              preview.globalMin,
+              preview.globalMax,
+              preview.sliceIdx,
+            ).catch(() => null)
+          : null;
+        if (signal.aborted) return true;
         return webview.postMessage({
           type: 'remoteSliceMode',
           sourceIdentity: `${os.hostname()}|${uri.toString()}`,
@@ -1123,9 +1159,13 @@ export class NiiEditorProvider implements vscode.CustomReadonlyEditorProvider {
             coronal: Math.floor(header.ny / 2),
             sagittal: Math.floor(header.nx / 2),
           },
-          axialSlice: preview?.slices.axial,
-          coronalSlice: preview?.slices.coronal,
-          sagittalSlice: preview?.slices.sagittal,
+          ...(firstFrame
+            ? { previewFrame: firstFrame.frame, previewFrameGzip: firstFrame.gzip }
+            : {
+                axialSlice: preview?.slices.axial,
+                coronalSlice: preview?.slices.coronal,
+                sagittalSlice: preview?.slices.sagittal,
+              }),
           partialPreview: true,
           perfExtTiming: { isRemoteSSH: true, path: 'remote-parsed-slice' },
         });
@@ -1263,4 +1303,15 @@ export class NiiEditorProvider implements vscode.CustomReadonlyEditorProvider {
       this.chunkProgressItem.hide();
     }
   }
+}
+
+/**
+ * postMessage structured-clones an ArrayBuffer; Node Buffers can be slices of
+ * a larger pool allocation, so hand the webview an exact, standalone buffer.
+ */
+function toStandaloneArrayBuffer(data: Buffer): ArrayBuffer {
+  if (data.byteOffset === 0 && data.byteLength === data.buffer.byteLength) {
+    return data.buffer as ArrayBuffer;
+  }
+  return data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) as ArrayBuffer;
 }

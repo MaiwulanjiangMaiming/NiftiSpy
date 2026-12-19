@@ -14,6 +14,7 @@ function productionRuntime() {
         export * from './src/nifti/headerParser';
         export * from './src/nifti/sliceExtractor';
         export * from './src/LocalFileProxy';
+        export * from './src/proxy/hostRelay';
         export * from './webview/sliceFrame';
         export { makeSliceCacheKey } from './webview/SliceCacheDB';
         export { testConfig } from 'vscode';

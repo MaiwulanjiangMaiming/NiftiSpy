@@ -2,6 +2,28 @@
 
 All notable changes to NiftiSpy will be documented in this file.
 
+## [3.1.0] - 2026-11-01
+
+### Changed — Remote-SSH slice transport v2
+
+- Relay the proxy's native int8/int16 plane instead of expanding every slice to scaled Float32 on the host. The proxy gzips the native plane for the tunnel and only keeps the compressed body when it is smaller; the webview inflates it on Chromium's stream thread pool and expands it with `decodeRawSlice`. Float32 sources still use gzipped Float32. On a synthetic 512×512×96 int16 volume the center axial plane drops from 1024 KB (Float32) to 512 KB (native) to 216 KB (native + gzip).
+- Keep a bounded client-side LRU of recently displayed host planes. Scrolling back and the full-resolution upgrade after a wheel burst now hit memory instead of paying another SSH round trip. The cache is keyed by source identity, axis, index, factor and timepoint, bounded by decoded bytes and entries, cleared on image/transport changes, and seeded with the planes the initial preview already fetched.
+- Add direction-aware predictive prefetch for host-relayed slices. After the visible plane resolves, the viewer plans a nearest-first window ahead of the wheel from the measured link budget (about 150 ms of bandwidth, at most 4 planes). A reversal or a jump cancels prefetches that are no longer ahead of the current position.
+- Add explicit per-request cancellation. Transport-v2 requests carry an id; aborted wheel ticks and stale prefetches send `sliceCancel`, the extension host aborts the loopback request, and the proxy's response-close hook stops the extraction. Superseded slices no longer keep remote CPU or bandwidth busy.
+- Use a dedicated keep-alive HTTP agent for host-to-proxy relay requests, so a prefetch burst reuses one loopback connection instead of opening a socket per plane.
+- Feed the bandwidth estimator the real wire byte count (compressed/native), not the decoded Float32 size, so adaptive downsampling is not fooled into raising quality on a slow link.
+
+### Added — Gzipped first-preview frames
+
+- Encode the initial Remote-SSH preview as one versioned binary frame (the `/preview-bin` layout), gzip it at level 1 when the frame is at least 32 KB, and decode it on the webview's stream thread pool. The host sends plane arrays only as a fallback. This removes the synchronous multi-megabyte structured clone on the extension host and cuts the first-image payload on slow links (synthetic benchmark: 5.6 MB → 392 KB).
+- Apply the same transport to parsed remote formats and to the progressive orthogonal preview. Async compression is sequence-guarded so an older frame cannot overwrite a newer one.
+- Seed the client slice cache from the initial and orthogonal previews, making the first wheel ticks around the preview position local cache hits.
+
+### Added — Verification
+
+- New regressions for the relay envelope (native, Float32, factor sampling, gzip, abort), the wire decoder, the client cache/prefetch planner, the viewer request/response/cancel flow, and preview-frame gzip round trips.
+- New `npm run bench:slice -- 512 96 60 20` benchmark. It runs the production proxy and relay against a synthetic int16 volume and reports native/Float32/gzip wire sizes, host relay time, preview-frame size and a projected per-slice latency model.
+
 ## [3.0.4] - 2026-10-27
 
 ### Fixed — Remote-SSH `.nii.gz` slice mode could not scroll

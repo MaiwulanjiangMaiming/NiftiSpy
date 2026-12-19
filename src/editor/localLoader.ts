@@ -12,6 +12,7 @@ import { resolveAnalyzePair, type AnalyzePair } from '../io/analyzePair';
 import { computeVoxelStats } from './stats';
 import { GzipVolumeLoader } from './gzipLoader';
 import { isAbortError } from '../errors';
+import { encodePreviewFrame } from '../proxy/previewTransport';
 
 import type { Timing } from './types';
 
@@ -540,6 +541,22 @@ export class LocalVolumeLoader {
           return true;
         }
 
+        // Ship the first image as one gzipped binary frame instead of three
+        // structured-cloned Float32 planes. The viewer decodes the same format
+        // /preview-bin uses, so this only changes what crosses the tunnel.
+        const firstFrame = preview
+          ? await encodePreviewFrame(
+              preview.header,
+              preview.slices,
+              preview.globalMin,
+              preview.globalMax,
+              preview.sliceIdx,
+            ).catch(() => null)
+          : null;
+        if (signal.aborted) {
+          this.remoteHttpFallbacks.delete(loadId);
+          return true;
+        }
         const ok = await webview.postMessage({
           type: 'remoteSliceMode',
           sourceIdentity: `${os.hostname()}|${uri.toString()}`,
@@ -561,9 +578,13 @@ export class LocalVolumeLoader {
           slope: preview?.slope ?? 1,
           inter: preview?.inter ?? 0,
           sliceIdx: preview?.sliceIdx,
-          axialSlice: preview?.slices.axial,
-          coronalSlice: preview?.slices.coronal,
-          sagittalSlice: preview?.slices.sagittal,
+          ...(firstFrame
+            ? { previewFrame: firstFrame.frame, previewFrameGzip: firstFrame.gzip }
+            : {
+                axialSlice: preview?.slices.axial,
+                coronalSlice: preview?.slices.coronal,
+                sagittalSlice: preview?.slices.sagittal,
+              }),
           partialPreview: true,
           perfExtTiming: {
             isRemoteSSH: true,
@@ -592,22 +613,39 @@ export class LocalVolumeLoader {
           void relay.catch((err) => this.logPerf(`[remote-ssh-slice] full-volume relay failed: ${String(err)}`));
         }
         if (isGzip) {
+          let orthoSeq = 0;
+          let orthoPosted = 0;
           const unsubscribe = this.proxy.subscribeGzipPreview(entryId, (ortho) => {
             if (signal.aborted) return;
-            void webview.postMessage({
-              type: 'previewOrtho',
-              url: external.toString(),
-              validationToken,
-              header: ortho.header,
-              globalMin: ortho.min,
-              globalMax: ortho.max,
-              slope: ortho.slope,
-              inter: ortho.inter,
-              sliceIdx: ortho.sliceIdx,
-              axialSlice: ortho.axial,
-              coronalSlice: ortho.coronal,
-              sagittalSlice: ortho.sagittal,
-            });
+            const seq = ++orthoSeq;
+            void encodePreviewFrame(
+              ortho.header,
+              { axial: ortho.axial, coronal: ortho.coronal, sagittal: ortho.sagittal },
+              ortho.min,
+              ortho.max,
+              ortho.sliceIdx,
+            )
+              .then((frame) => {
+                // Compression is async; never let an older frame overwrite a
+                // newer one after a later preview has already been sent.
+                if (signal.aborted || seq < orthoPosted) return;
+                orthoPosted = seq;
+                return webview.postMessage({
+                  type: 'previewOrtho',
+                  previewSeq: seq,
+                  url: external.toString(),
+                  validationToken,
+                  header: ortho.header,
+                  globalMin: ortho.min,
+                  globalMax: ortho.max,
+                  slope: ortho.slope,
+                  inter: ortho.inter,
+                  sliceIdx: ortho.sliceIdx,
+                  previewFrame: frame.frame,
+                  previewFrameGzip: frame.gzip,
+                });
+              })
+              .catch(() => {});
           });
           signal.addEventListener('abort', unsubscribe, { once: true });
           void this.proxy.whenGzipIndexReady(entryId).finally(() => signal.removeEventListener('abort', unsubscribe));
