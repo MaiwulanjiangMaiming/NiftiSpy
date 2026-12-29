@@ -1,35 +1,11 @@
+import * as fs from 'fs';
 import * as path from 'path';
 import * as zlib from 'zlib';
-import { parseNpyLayout, parseNpyVolume } from '../nifti/npyParser';
-import { fileStamp, readFileBytes, tempFilesFor, writeTempVolume } from './header';
+import { promisify } from 'util';
+import { npyHeaderFromLayout, npyHeaderSize, parseNpyLayout, parseNpyVolume, type NpyLayout } from '../nifti/npyParser';
+import { compressedHeader } from './compressed';
+import { fileStamp, materializeVolume, readRange, tempFilesFor } from './header';
 import type { ParseOptions, ParsedVolume, VolumeFormat } from './types';
-
-/** Minimal ZIP reader for NumPy `.npz` archives (stored + deflate). */
-export const npzFormat: VolumeFormat = {
-  id: 'npz',
-  label: 'NumPy archive',
-  extensions: ['.npz'],
-  async parse(filePath: string, opts: ParseOptions): Promise<ParsedVolume> {
-    const archive = await readFileBytes(filePath);
-    const member = selectNpyMember(archive, filePath);
-    const parsed = parseNpyVolume(member.data);
-    parsed.header.descrip = `${member.name} · ${parsed.header.descrip}`.slice(0, 80);
-    if (opts.memory) return parsed;
-
-    // Remote-SSH slice mode: materialize the plain array once, then every
-    // /slice request is a random read on the remote disk.
-    const voxelBytes =
-      parsed.header.nx * parsed.header.ny * parsed.header.nz * parsed.header.nt * parsed.header.bytesPerVoxel;
-    const data = parsed.rawData!.subarray(parsed.header.voxOffset, parsed.header.voxOffset + voxelBytes);
-    const stamp = await fileStamp([filePath]);
-    const dataPath = await writeTempVolume(data, stamp ? `npz:v2:${stamp}:${member.name}` : undefined);
-    return {
-      header: { ...parsed.header, voxOffset: 0 },
-      dataPath,
-      tempFiles: tempFilesFor(dataPath),
-    };
-  },
-};
 
 interface ZipEntry {
   name: string;
@@ -39,45 +15,129 @@ interface ZipEntry {
   local: number;
 }
 
-interface NpyMember {
-  name: string;
-  data: Uint8Array;
+interface NpyMember extends ZipEntry {
+  start: number;
+  layout: NpyLayout;
 }
 
-function selectNpyMember(archive: Uint8Array, filePath: string): NpyMember {
-  const view = new DataView(archive.buffer, archive.byteOffset, archive.byteLength);
-  const eocd = findEocd(view);
-  if (eocd < 0) throw new Error('not a valid .npz archive (missing ZIP directory)');
-  const entryCount = view.getUint16(eocd + 10, true);
-  let offset = view.getUint32(eocd + 16, true);
+const inflate = promisify(zlib.inflateRaw);
+// Cache only offsets and shapes. Never retain archive contents or view state.
+const members = new Map<string, Promise<NpyMember>>();
+
+async function selectedMember(filePath: string, stamp: string | null): Promise<NpyMember> {
+  if (!stamp) return selectNpyMember(filePath);
+  const hit = members.get(stamp);
+  if (hit) return hit;
+  const pending = selectNpyMember(filePath);
+  members.set(stamp, pending);
+  if (members.size > 64) members.delete(members.keys().next().value!);
+  try {
+    return await pending;
+  } catch (err) {
+    if (members.get(stamp) === pending) members.delete(stamp);
+    throw err;
+  }
+}
+
+export const npzFormat: VolumeFormat = {
+  id: 'npz',
+  label: 'NumPy archive',
+  extensions: ['.npz'],
+  async parse(filePath: string, opts: ParseOptions): Promise<ParsedVolume> {
+    const stamp = await fileStamp([filePath]);
+    const member = await selectedMember(filePath, stamp);
+    const { start, layout, method, name, compressed, raw } = member;
+    const header = npyHeaderFromLayout(layout, 0);
+    header.descrip = `${name} · ${header.descrip}`.slice(0, 80);
+    const decode = async () => {
+      const bytes = await readRange(filePath, start, start + compressed);
+      if (bytes.length !== compressed) throw new Error('truncated .npz member');
+      const data = method === 0 ? bytes : await inflate(bytes, { maxOutputLength: raw });
+      if (data.length !== raw) throw new Error('incorrect .npz member length');
+      return parseNpyVolume(data);
+    };
+    if (opts.memory) {
+      const parsed = await decode();
+      parsed.header.descrip = header.descrip;
+      return parsed;
+    }
+    if (method === 0 && !layout.needsTransform) {
+      header.voxOffset = start + layout.voxOffset;
+      return { header, dataPath: filePath };
+    }
+    const dataPath = await materializeVolume(
+      [filePath],
+      `npz:v3:${start}:${name}`,
+      header.volumeBytes,
+      async () => {
+        const parsed = await decode();
+        return parsed.rawData.subarray(parsed.header.voxOffset, parsed.header.voxOffset + header.volumeBytes);
+      },
+      stamp,
+    );
+    return { header, dataPath, tempFiles: tempFilesFor(dataPath) };
+  },
+};
+
+/** Read bounded windows of the ZIP directory instead of reading every volume. */
+async function directory(filePath: string) {
+  const { size } = await fs.promises.stat(filePath);
+  let base = Math.max(0, size - 65535 - 22);
+  let bytes = await readRange(filePath, base, size);
+  let view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let footer = view.byteLength - 22;
+  for (; footer >= 0; footer--) {
+    if (
+      view.getUint32(footer, true) === 0x06054b50 &&
+      footer + 22 + view.getUint16(footer + 20, true) === view.byteLength
+    )
+      break;
+  }
+  if (footer < 0) throw new Error('not a valid .npz archive (missing ZIP directory)');
+  const end = base + footer;
+  const entryCount = view.getUint16(footer + 10, true);
+  const directoryStart = view.getUint32(footer + 16, true);
+  if (directoryStart === 0xffffffff) throw new Error('ZIP64 .npz archives are not supported');
+  const candidates: ZipEntry[] = [];
+  let offset = directoryStart;
+  for (let i = 0; i < entryCount; i++) {
+    if (offset < base || (offset + 46 + 65535 > base + bytes.length && base + bytes.length < end)) {
+      base = offset;
+      bytes = await readRange(filePath, base, Math.min(end, base + 256 * 1024));
+      view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    }
+    const pos = offset - base;
+    if (offset + 46 > end || pos + 46 > bytes.length || view.getUint32(pos, true) !== 0x02014b50)
+      throw new Error('corrupt .npz directory');
+    const nameLen = view.getUint16(pos + 28, true);
+    const extraLen = view.getUint16(pos + 30, true);
+    const commentLen = view.getUint16(pos + 32, true);
+    offset += 46 + nameLen + extraLen + commentLen;
+    if (offset > end || pos + 46 + nameLen > bytes.length) throw new Error('truncated .npz directory');
+    const flags = view.getUint16(pos + 8, true);
+    const name = Buffer.from(bytes.buffer, bytes.byteOffset + pos + 46, nameLen).toString(
+      flags & 0x800 ? 'utf8' : 'latin1',
+    );
+    if (/\.npy$/i.test(name) && !name.startsWith('__MACOSX/') && !(flags & 1)) {
+      candidates.push({
+        name,
+        method: view.getUint16(pos + 10, true),
+        compressed: view.getUint32(pos + 20, true),
+        raw: view.getUint32(pos + 24, true),
+        local: view.getUint32(pos + 42, true),
+      });
+    }
+  }
+  if (!candidates.length) throw new Error('no .npy array found inside .npz');
+  return { candidates, directoryStart };
+}
+
+async function selectNpyMember(filePath: string): Promise<NpyMember> {
+  const { candidates, directoryStart } = await directory(filePath);
   const wanted = path
     .basename(filePath)
     .replace(/\.npz$/i, '')
     .toLowerCase();
-  const candidates: ZipEntry[] = [];
-
-  for (let i = 0; i < entryCount; i++) {
-    if (offset + 46 > archive.length || view.getUint32(offset, true) !== 0x02014b50) break;
-    const flags = view.getUint16(offset + 8, true);
-    const method = view.getUint16(offset + 10, true);
-    const compressed = view.getUint32(offset + 20, true);
-    const raw = view.getUint32(offset + 24, true);
-    const nameLen = view.getUint16(offset + 28, true);
-    const extraLen = view.getUint16(offset + 30, true);
-    const commentLen = view.getUint16(offset + 32, true);
-    const local = view.getUint32(offset + 42, true);
-    const nameBytes = archive.subarray(offset + 46, offset + 46 + nameLen);
-    const name =
-      flags & 0x800
-        ? new TextDecoder().decode(nameBytes)
-        : Buffer.from(nameBytes.buffer, nameBytes.byteOffset, nameBytes.byteLength).toString('latin1');
-    if (/\.npy$/i.test(name) && !name.startsWith('__MACOSX/')) {
-      candidates.push({ name, method, compressed, raw, local });
-    }
-    offset += 46 + nameLen + extraLen + commentLen;
-  }
-
-  if (candidates.length === 0) throw new Error('no .npy array found inside .npz');
   const exact = candidates.find(
     (c) =>
       path.posix
@@ -85,49 +145,44 @@ function selectNpyMember(archive: Uint8Array, filePath: string): NpyMember {
         .replace(/\.npy$/i, '')
         .toLowerCase() === wanted,
   );
-  // A training checkpoint often starts with scalar metadata (e.g. epoch).
-  // Prefer the matching array, then the first supported image. Keep a 1D
-  // fallback without holding on to every uncompressed archive member.
   if (exact) candidates.unshift(...candidates.splice(candidates.indexOf(exact), 1));
-  let vector: NpyMember | undefined;
+  let fallback: NpyMember | undefined;
   let firstError: unknown;
   for (const entry of candidates) {
     try {
-      const data = extractNpyMember(archive, view, entry);
-      const { shape } = parseNpyLayout(data);
-      if (entry === exact || shape.length >= 2) return { name: entry.name, data };
-      vector ??= { name: entry.name, data };
+      const member = await inspect(filePath, entry, directoryStart);
+      const { nx, ny, nz } = npyHeaderFromLayout(member.layout, 0);
+      // A 4×4 affine or a thumbnail is often stored before the actual scan.
+      if (entry === exact || (nx > 1 && ny > 1 && nz > 1)) return member;
+      if (!fallback || (fallback.layout.shape.length === 1 && member.layout.shape.length >= 2)) fallback = member;
     } catch (err) {
       firstError ??= err;
     }
   }
-  if (vector) return vector;
+  if (fallback) return fallback;
   throw firstError;
 }
 
-function extractNpyMember(archive: Uint8Array, view: DataView, picked: ZipEntry): Uint8Array {
+async function inspect(filePath: string, picked: ZipEntry, end: number): Promise<NpyMember> {
   if (picked.method !== 0 && picked.method !== 8)
     throw new Error(`unsupported .npz compression method ${picked.method}`);
-  if (picked.compressed === 0xffffffff || picked.raw === 0xffffffff)
+  if (picked.compressed === 0xffffffff || picked.raw === 0xffffffff || picked.local === 0xffffffff)
     throw new Error('ZIP64 .npz archives are not supported');
-  const localOffset = picked.local;
-  if (localOffset + 30 > archive.length || view.getUint32(localOffset, true) !== 0x04034b50) {
+  const local = await readRange(filePath, picked.local, picked.local + 30);
+  const view = new DataView(local.buffer, local.byteOffset, local.byteLength);
+  if (local.length !== 30 || view.getUint32(0, true) !== 0x04034b50 || view.getUint16(8, true) !== picked.method)
     throw new Error('corrupt .npz member header');
-  }
-  const nameLen = view.getUint16(localOffset + 26, true);
-  const extraLen = view.getUint16(localOffset + 28, true);
-  const dataStart = localOffset + 30 + nameLen + extraLen;
-  if (!picked.raw || dataStart + picked.compressed > archive.length) throw new Error('truncated .npz member');
-  const compressed = archive.subarray(dataStart, dataStart + picked.compressed);
-  const data = picked.method === 0 ? compressed : zlib.inflateRawSync(compressed, { maxOutputLength: picked.raw });
-  if (data.byteLength !== picked.raw) throw new Error('incorrect .npz member length');
-  return data;
-}
-
-function findEocd(view: DataView): number {
-  const min = Math.max(0, view.byteLength - 22 - 65535);
-  for (let i = view.byteLength - 22; i >= min; i--) {
-    if (view.getUint32(i, true) === 0x06054b50) return i;
-  }
-  return -1;
+  const start = picked.local + 30 + view.getUint16(26, true) + view.getUint16(28, true);
+  if (
+    !picked.compressed ||
+    start + picked.compressed > end ||
+    (picked.method === 0 && picked.compressed !== picked.raw)
+  )
+    throw new Error('truncated .npz member');
+  const data =
+    picked.method === 0
+      ? await readRange(filePath, start, start + Math.min(picked.raw, 128 * 1024))
+      : await compressedHeader(filePath, start, picked.compressed, 'raw', npyHeaderSize);
+  const layout = parseNpyLayout(data, picked.raw);
+  return { ...picked, start, layout };
 }

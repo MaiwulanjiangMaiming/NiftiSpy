@@ -1,4 +1,3 @@
-import { sampleRange, volumeView } from '../../src/nifti/voxelData';
 /**
  * Preview payload decoding shared by every load path in the viewer.
  *
@@ -18,6 +17,8 @@ export interface SliceIdxMessage {
 }
 
 export interface PreviewData {
+  scannedRows?: number;
+  progressGrid?: Omit<import('./navigation').NavigationVolume, 'data'> & { data: ArrayBuffer };
   header: NiiHeader;
   globalMin: number;
   globalMax: number;
@@ -29,6 +30,7 @@ export interface PreviewData {
   coronalSlice?: ArrayBuffer | Float32Array;
   sagittalSlice?: ArrayBuffer | Float32Array;
   partialPreview?: boolean;
+  axialFirst?: boolean;
   deferFullVolume?: boolean;
   remoteStreaming?: boolean;
   url?: string;
@@ -117,24 +119,4 @@ export function sliceHasSignal(arr: Float32Array): boolean {
     if (arr[i] !== 0) return true;
   }
   return false;
-}
-
-/** Concatenate an array of Uint8Array chunks into one contiguous buffer. */
-export function concatUint8Chunks(chunks: Uint8Array[], totalLen?: number): Uint8Array {
-  const total = totalLen ?? chunks.reduce((s, c) => s + c.byteLength, 0);
-  const out = new Uint8Array(total);
-  let off = 0;
-  for (const c of chunks) {
-    out.set(c, off);
-    off += c.byteLength;
-  }
-  return out;
-}
-
-/**
- * Compute volume min/max with typed-array fast path + sampling.
- * Mirrors the extension host's computeVoxelStats so display stats match.
- */
-export function computeVolumeStatsWebview(rawData: Uint8Array, header: NiiHeader): { min: number; max: number } {
-  return sampleRange(volumeView(rawData, header), header);
 }

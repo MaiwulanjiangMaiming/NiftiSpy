@@ -355,7 +355,7 @@ export class TransferEngine {
     const { nx, ny, nz, datatype } = header;
     const slope = header.scl_slope || 1,
       inter = header.scl_slope ? header.scl_inter || 0 : 0;
-    const nativeData = volumeView(volume.data, header, volume.offset);
+    const nativeData = volumeView(volume.data, header, volume.offset, 'owned');
     const needsConversion = slope !== 1 || inter !== 0;
     this.reportProgress(id, signal, 0.9, 'computing range', true);
     const { min, max } = sampleRange(nativeData, header);

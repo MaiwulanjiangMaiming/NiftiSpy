@@ -56,7 +56,6 @@ export interface InteractionHost {
   readonly dataSlope: number;
   readonly dataInter: number;
   readonly perfProfile: { readonly tier: 'high' | 'medium' | 'low' };
-  readonly sliceRenderCache: { clear(): void };
   readonly registration: RegistrationController;
   readonly compareRenderer: CompareRenderer;
   readonly maximizedView: string | null;
@@ -112,7 +111,7 @@ export interface InteractionHost {
   onUserScrollSlices(): void;
   scheduleSingleViewRender(axis: Axis): void;
   volumeHasTimepoint(t: number): boolean;
-  refreshSlices(axes: Axis[], interactive?: boolean): Promise<void>;
+  refreshSlices(axes: Axis[], interactive?: boolean, temporal?: boolean): Promise<void>;
   scheduleLODUpgrade(axis: Axis): void;
   computeRoiArea(axis: Axis, x1: number, y1: number, x2: number, y2: number): number;
   computeLineDistance(axis: Axis, x1: number, y1: number, x2: number, y2: number): number;
@@ -127,7 +126,7 @@ export interface InteractionHost {
     pixelH: number;
     maxIndex: number;
   };
-  paintMIP(interactive?: boolean): void;
+  paintMIP(interactive?: boolean): Promise<boolean>;
   scheduleMIPRender(interactive: boolean): void;
   setupVolumeInteraction(): void;
   handleKeyboardAction(action: string): void;
@@ -207,7 +206,6 @@ export function setupInteraction(host: InteractionHost): void {
     const activeImg = host.images[host.activeImageIdx];
     if (activeImg) activeImg.colormap = cmapSelect.value;
     host.colormap = cmapSelect.value;
-    host.sliceRenderCache.clear();
     host.renderColormapPreview();
     scheduleRender();
   });
@@ -439,7 +437,7 @@ export function setupInteraction(host: InteractionHost): void {
   });
 
   const btnExport = document.getElementById('btn-export') as HTMLButtonElement;
-  btnExport?.addEventListener('click', () => {
+  btnExport?.addEventListener('click', async () => {
     if (!host.header) return;
     // Determine which axis to export (maximized or axial default)
     const exportAxis = (host.maximizedView || 'axial') as Axis | 'mip';
@@ -452,7 +450,10 @@ export function setupInteraction(host: InteractionHost): void {
         host.showToast('Click the MIP view and wait for the projection to load.');
         return;
       }
-      host.paintMIP(false);
+      if (!(await host.paintMIP(false)) || host.maximizedView !== 'mip') {
+        host.showToast('Wait for the current projection before exporting.');
+        return;
+      }
     } else {
       const displayed = host.currentSlices[exportAxis];
       if (
@@ -461,6 +462,7 @@ export function setupInteraction(host: InteractionHost): void {
           !displayed ||
           displayed.index !== host.sliceIdx[exportAxis] ||
           displayed.time !== host.timeIdx ||
+          displayed.approximate ||
           displayed.factor > 1)
       ) {
         host.showToast('Wait for the full-resolution slice before exporting.');
@@ -592,12 +594,14 @@ export function setupInteraction(host: InteractionHost): void {
   timeSlider?.addEventListener('input', () => {
     if (!host.header) return;
     const nt = Math.max(1, host.header.nt || 1);
-    host.timeIdx = Math.max(0, Math.min(nt - 1, parseInt(timeSlider.value, 10) || 0));
+    const time = Math.max(0, Math.min(nt - 1, parseInt(timeSlider.value, 10) || 0));
+    if (time === host.timeIdx) return;
+    host.timeIdx = time;
     host.a11yAnnounce(`time ${host.timeIdx + 1}`);
     host.onUserScrollSlices();
     host.updateSliderValues();
     if (host.volumeHasTimepoint(host.timeIdx)) scheduleRender();
-    else void host.refreshSlices(['axial', 'coronal', 'sagittal'], true);
+    else void host.refreshSlices(['axial', 'coronal', 'sagittal'], true, true);
   });
 
   document.querySelectorAll('.vb').forEach((btn) => {
@@ -623,7 +627,7 @@ export function setupInteraction(host: InteractionHost): void {
         if (e.ctrlKey || e.metaKey) {
           const zoomFactor = e.deltaY > 0 ? 0.9 : 1.1;
           host.viewState[axis].zoom = Math.max(0.5, Math.min(10, host.viewState[axis].zoom * zoomFactor));
-          scheduleRender();
+          host.scheduleSingleViewRender(axis);
         } else {
           const now = Date.now();
           const timeDelta = now - lastScrollTime;
@@ -718,7 +722,7 @@ export function setupInteraction(host: InteractionHost): void {
         }
         lastX = e.clientX;
         lastY = e.clientY;
-        host.updateSingleView(axis);
+        host.scheduleSingleViewRender(axis);
       }
     });
 
@@ -793,7 +797,7 @@ export function setupInteraction(host: InteractionHost): void {
           const scale = dist / lastPinchDist;
           host.viewState[axis].zoom = Math.max(0.5, Math.min(10, host.viewState[axis].zoom * scale));
           lastPinchDist = dist;
-          host.updateSingleView(axis);
+          host.scheduleSingleViewRender(axis);
         } else if (isDragging && e.touches.length === 1) {
           const dx = e.touches[0].clientX - lastX;
           const dy = e.touches[0].clientY - lastY;
@@ -804,7 +808,7 @@ export function setupInteraction(host: InteractionHost): void {
           }
           lastX = e.touches[0].clientX;
           lastY = e.touches[0].clientY;
-          host.updateSingleView(axis);
+          host.scheduleSingleViewRender(axis);
         }
       },
       { passive: true },
@@ -1321,7 +1325,7 @@ export function setupInteraction(host: InteractionHost): void {
       host.viewState[axis].panX = (effectiveMx - 0.5) * 2 * maxPanX;
       host.viewState[axis].panY = (effectiveMy - 0.5) * 2 * maxPanY;
 
-      host.updateSingleView(axis);
+      host.scheduleSingleViewRender(axis);
     });
   }
 
@@ -1440,7 +1444,7 @@ export function setupInteraction(host: InteractionHost): void {
         const newIdx = Math.max(0, Math.min(max, host.sliceIdx[axis] + delta));
         if (newIdx !== host.sliceIdx[axis]) {
           host.sliceIdx[axis] = newIdx;
-          if (host.volumeHasTimepoint(host.timeIdx)) host.updateSingleView(axis);
+          if (host.volumeHasTimepoint(host.timeIdx)) host.scheduleSingleViewRender(axis);
           else {
             void host.refreshSlices([axis], true);
             host.scheduleLODUpgrade(axis);

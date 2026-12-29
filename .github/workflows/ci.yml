@@ -40,35 +40,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Build native module
-        run: cargo build --release --manifest-path native/Cargo.toml
-      - name: Stage platform-specific binary
-        shell: bash
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Build and verify the native module
         run: |
-          # Locate the cargo output artifact (platform-dependent extension)
-          ARTIFACT=""
-          for f in niftispy_native.node \
-                   libniftispy_native.dylib libniftispy_native.so \
-                   niftispy_native.dll; do
-            if [ -f "native/target/release/$f" ]; then
-              ARTIFACT="native/target/release/$f"; break
-            fi
-          done
-          if [ -z "$ARTIFACT" ]; then echo "No artifact found in target/release"; exit 1; fi
-          cp "$ARTIFACT" "niftispy_native.${{ matrix.target }}.node"
-          echo "Staged niftispy_native.${{ matrix.target }}.node"
-      - name: Smoke test (load + decompress)
-        shell: bash
-        run: |
-          printf 'niftispy-test' | gzip > test.gz
-          node -e "
-            const n = require('./niftispy_native.${{ matrix.target }}.node');
-            n.fastDecompressGzipFileAsync('test.gz').then(buf => {
-              const s = buf.toString();
-              if (s !== 'niftispy-test') { console.error('mismatch:', s); process.exit(1); }
-              console.log('functional OK');
-            }).catch(e => { console.error(e); process.exit(1); });
-          "
+          npm run build:native -- --stage
+          node scripts/qa/check-native.js niftispy_native.${{ matrix.target }}.node
       - uses: actions/upload-artifact@v4
         with:
           name: native-${{ matrix.target }}

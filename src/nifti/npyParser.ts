@@ -9,7 +9,7 @@ import type { NiiHeader } from './headerParser';
  * - Fortran order already has the first axis fastest, so `(x, y, z)` maps 1:1.
  */
 
-import { makeNiftiHeader } from '../formats/header';
+import { makeNiftiHeader, swapBytes } from '../formats/header';
 
 const NPY_MAGIC = [0x93, 0x4e, 0x55, 0x4d, 0x50, 0x59];
 
@@ -46,22 +46,24 @@ export interface NpyLayout {
   needsTransform: boolean;
 }
 
-/** Parse only the header; `totalSize` lets a partial remote read pass. */
-export function parseNpyLayout(source: Uint8Array, totalSize = source.length): NpyLayout {
+/** Total number of bytes to read before the first voxel, including the preamble. */
+export function npyHeaderSize(source: Uint8Array): number {
   if (source.length < 12) throw new Error('not a NumPy .npy file');
   for (let i = 0; i < NPY_MAGIC.length; i++) {
     if (source[i] !== NPY_MAGIC[i]) throw new Error('not a NumPy .npy file');
   }
   const major = source[6];
-  const headerStart = major === 1 ? 10 : 12;
-  const headerLen =
-    major === 1 ? source[8] | (source[9] << 8) : source[8] | (source[9] << 8) | (source[10] << 16) | (source[11] << 24);
-  if (major !== 1 && major !== 2 && major !== 3) {
-    throw new Error(`unsupported .npy version ${major}`);
-  }
-  if (headerStart + headerLen > source.length) throw new Error('truncated .npy header');
+  const view = new DataView(source.buffer, source.byteOffset, source.byteLength);
+  if (major === 1) return 10 + view.getUint16(8, true);
+  if (major === 2 || major === 3) return 12 + view.getUint32(8, true);
+  throw new Error(`unsupported .npy version ${major}`);
+}
 
-  const text = new TextDecoder().decode(source.subarray(headerStart, headerStart + headerLen));
+/** Parse only the header; `totalSize` lets a partial remote read pass. */
+export function parseNpyLayout(source: Uint8Array, totalSize = source.length): NpyLayout {
+  const voxOffset = npyHeaderSize(source);
+  if (voxOffset > source.length) throw new Error('truncated .npy header');
+  const text = new TextDecoder().decode(source.subarray(source[6] === 1 ? 10 : 12, voxOffset));
   const descr = /'descr'\s*:\s*'([^']+)'/.exec(text)?.[1] ?? '';
   const fortran = /'fortran_order'\s*:\s*(True|False)/.exec(text)?.[1] === 'True';
   const shapeText = /'shape'\s*:\s*\(([^)]*)\)/.exec(text)?.[1];
@@ -86,8 +88,8 @@ export function parseNpyLayout(source: Uint8Array, totalSize = source.length): N
 
   const voxelCount = shape.reduce((a, b) => a * b, 1);
   if (voxelCount === 0) throw new Error('empty array');
-  const voxOffset = headerStart + headerLen;
-  if (voxelCount * bytes > totalSize - voxOffset) throw new Error('truncated .npy data');
+  if (!Number.isSafeInteger(voxelCount * bytes) || voxelCount * bytes > totalSize - voxOffset)
+    throw new Error('truncated .npy data');
 
   return {
     datatype,
@@ -155,14 +157,7 @@ export function parseNpyVolume(source: Uint8Array): NpyVolume {
     outOffset = 0;
   } else if (layout.order === '>' && bytes > 1) {
     // Byte-swap into a little-endian copy.
-    rawData = copyRange(file, voxOffset, voxOffset + layout.voxelCount * bytes);
-    for (let i = 0; i < rawData.length; i += bytes) {
-      for (let a = i, b = i + bytes - 1; a < b; a++, b--) {
-        const t = rawData[a];
-        rawData[a] = rawData[b];
-        rawData[b] = t;
-      }
-    }
+    rawData = swapBytes(file.subarray(voxOffset, voxOffset + layout.voxelCount * bytes), bytes);
     outOffset = 0;
   } else if (outOffset % bytes !== 0) {
     rawData = copyRange(file, voxOffset, voxOffset + layout.voxelCount * bytes);

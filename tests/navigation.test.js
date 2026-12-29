@@ -61,6 +61,9 @@ function setup(grid, t = 0) {
   const rt = sourceRuntime('webview/viewer.ts', ['refreshSlices', 'setCurrentSlice', 'scheduleExactSlice'], {
     performance: { now: () => clock },
     hostSliceMode: true,
+    missStartedAt: {}, hostSliceSlowKnown: {}, hostSliceSlow: {},
+    getAxisGeometry: () => ({width:9, height:7}),
+    scheduleHostSlicePrefetch() {},
     isGzip: true,
     header: h,
     volumeData: null,
@@ -71,6 +74,7 @@ function setup(grid, t = 0) {
     currentLoadId: 'image-1',
     getActiveDownsample: () => 4,
     hostSliceCache: new Map(),
+    hostPrefetchInflight: new Map(),
     hostSliceCacheKey: (a, i, f, t) => [a, i, f, t].join('/'),
     navigationSlice,
     sliceIdx: { axial: 0, coronal: 0, sagittal: 0 },
@@ -169,4 +173,134 @@ test('cached exact revisits supersede pending upgrades and source switches canno
   rt.currentLoadId = 'image-2';
   tick(100);
   assert.deepEqual(sent, []);
+});
+
+test('a partial scan renders only completed rows and refuses axial requests beyond them', async () => {
+  const grid = readNavigationVolume({ ...msg, rows: 1, data: data.slice(0, 12).buffer }, h);
+  assert.deepEqual([...navigationSlice(grid, 'axial', 0, 0).data], [...data.slice(0, 12)]);
+  assert.equal(navigationSlice(grid, 'axial', 1, 0), undefined);
+  const frame = navigationSlice(grid, 'sagittal', 1, 0);
+  assert.equal(frame.scannedRows, 1);
+  assert.equal(frame.approximate, true);
+  assert.deepEqual([...frame.data], [0.5, 10.5, 20.5, NaN, NaN, NaN]);
+  for (const rows of [0, -1, 1.5, 3]) assert.equal(readNavigationVolume({ ...msg, rows }, h), undefined);
+  const { rt, paints, tick, sent } = setup();
+  rt.images[0].scanningGrid = grid;
+  await rt.refreshSlices(['coronal', 'sagittal'], true);
+  assert.deepEqual(
+    paints.map((p) => p.scannedRows),
+    [1, 1],
+  );
+  assert.deepEqual(sent, []);
+  tick(100);
+  assert.equal(sent.length, 2);
+  assert.ok(sent.every((args) => args[2] === 1));
+});
+
+test('an early grid fills unscanned views, grows as rows arrive and never replaces exact data', () => {
+  const hdr = { ...h, nz: 12 };
+  const image = {};
+  const initial = { data: new Float32Array(63), factor: 1, index: 1, time: 0 };
+  const rt = sourceRuntime('webview/viewer.ts', ['applyRemoteOrthoPreview', 'rememberExactPreview'], {
+    header: hdr,
+    volumeData: null,
+    fullVolumeLoaded: false,
+    timeIdx: 0,
+    images: [image],
+    activeImageIdx: 0,
+    enableLOD: true,
+    currentSlices: { axial: initial },
+    sliceIdx: { axial: 1, coronal: 2, sagittal: 3 },
+    globalMin: 0,
+    globalMax: 1,
+    interactiveAxes: new Set(),
+    readNavigationVolume,
+    navigationSlice,
+    toFloat32Array: (v) => v ?? new Float32Array(0),
+    updateSliderValues() {},
+    renderAllViews() {},
+  });
+  const send = (rows, scannedRows = 2 * rows) =>
+    rt.applyRemoteOrthoPreview({
+      scannedRows,
+      progressGrid: { ...msg, outNz: 6, rows, data: Float32Array.from({ length: 12 * rows }, (_, i) => i).buffer },
+    });
+  send(2);
+  assert.equal(rt.currentSlices.axial, initial);
+  assert.equal(rt.currentSlices.coronal.scannedRows, 2);
+  assert.equal(rt.currentSlices.sagittal.scannedRows, 2);
+  assert.equal(image.preview, undefined);
+  const exact = { index: 3, time: 0, factor: 1, data: new Float32Array(7 * 12) };
+  rt.currentSlices.sagittal = exact;
+  rt.interactiveAxes.add('coronal');
+  send(4, 3);
+  assert.equal(rt.currentSlices.coronal.scannedRows, 2, 'unread rows must stay masked');
+  send(4);
+  assert.equal(rt.currentSlices.coronal.scannedRows, 4);
+  assert.equal(rt.currentSlices.sagittal, exact);
+  assert.equal(image.preview, undefined);
+  rt.timeIdx = 1;
+  send(5);
+  assert.equal(rt.currentSlices.coronal.scannedRows, 4);
+});
+
+test('the webview remembers recent complete navigation grids only within the same route and byte budget',()=>{
+  const {NavigationCache}=sourceRuntime('webview/viewer/navigation.ts',['NavigationCache']);
+  const lru=new NavigationCache(data.byteLength*2,3);
+  const route={entryId:'1',token:'a'};
+  for(const time of [0,1]) lru.set(route,{...nav,time});
+  assert.equal(lru.get(route,0).time,0);
+  lru.set(route,{...nav,time:2});
+  assert.equal(lru.get(route,1),undefined);
+  lru.set(route,{...nav,time:3,rows:1});
+  assert.equal(lru.get(route,3),undefined);
+  assert.equal(lru.get(route,2).time,2);
+  assert.equal(lru.get({...route,token:'b'},0),undefined);
+});
+
+test('a raw NPZ relay asks for full resolution immediately, without an intermediate blurry repaint',async()=>{
+ const {rt,sent,paints,timers,tick}=setup(nav);
+ rt.isGzip=false;
+ rt.images[0].name='image.npz';
+ await rt.refreshSlices(['axial'],true);
+ assert.deepEqual(sent,[['axial',0,1,0]]);
+ assert.deepEqual(paints,['axial']);
+ tick(120);
+ assert.equal(timers.size,0);
+ assert.deepEqual(paints,['axial']);
+});
+
+test('a late exact request allows a marked preview, then replaces it without another transfer',async()=>{
+ const {rt,paints,tick}=setup(nav);
+ rt.isGzip=false;
+ let resolve, count=0;
+ rt.requestSliceFrame=()=>{count++;return new Promise(r=>{resolve=r;});};
+ const result=rt.refreshSlices(['axial'],true);
+ tick(30);assert.equal(paints.length,0);
+ tick(20);assert.equal(paints[0].approximate,true);
+ resolve(true);await result;
+ assert.equal(count,1);
+ assert.equal(paints[1],'axial');
+});
+
+test('switching back to a cached timepoint never requests the grid twice',()=>{
+ const {NavigationCache}=sourceRuntime('webview/viewer/navigation.ts',['NavigationCache']);
+ const route={entryId:'f'},img={route,loadId:'id',name:'image.npz',preParsedHeader:h,header:{...h,nt:3},navigation:nav};
+ const navigationCache=new NavigationCache();
+ const sent=[];
+ const rt=sourceRuntime('webview/viewer.ts',['requestNavigationGrid'],{
+   gridRequest:undefined, timeIdx:1, images:[img],activeImageIdx:0,enableLOD:true,hostSliceMode:true,
+   navigationCache,window:{clearTimeout(){},setTimeout(fn){return fn;}},requestAnimationFrame(){},
+   scheduleMIPRender(){},vscode:{postMessage:m=>sent.push(m)}
+ });
+ rt.requestNavigationGrid();
+ assert.equal(img.navigation,undefined);
+ const timer=rt.gridRequest;timer();
+ assert.equal(sent[0].time,1);
+ img.navigation={...nav,time:1};
+ rt.timeIdx=0;
+ rt.requestNavigationGrid();
+ assert.equal(img.navigation,nav);
+ assert.equal(rt.gridRequest,undefined);
+ assert.equal(sent.length,1);
 });

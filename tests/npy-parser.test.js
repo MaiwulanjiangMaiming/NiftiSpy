@@ -2,6 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const esbuild = require('esbuild');
+const scratch = require('./helpers/test-scratch')();
 
 let parseNpyVolume;
 let ready;
@@ -9,7 +10,7 @@ let ready;
 async function load() {
   if (ready) return ready;
   ready = (async () => {
-    const outfile = path.join(__dirname, '..', 'dist', 'npyParser.node.cjs');
+    const outfile = path.join(scratch.dir, 'npyParser.node.cjs');
     await esbuild.build({
       entryPoints: [path.join(__dirname, '..', 'src/nifti/npyParser.ts')],
       bundle: true,

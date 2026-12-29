@@ -112,7 +112,13 @@ export async function handleSlice(
         req,
         res,
         'application/octet-stream',
-        sliceHeaders(h, axis, factor, startedAt, entry.unpackPath ? 'disk' : 'source'),
+        sliceHeaders(
+          h,
+          axis,
+          factor,
+          startedAt,
+          entry.gzipScan?.residentData ? 'memory' : entry.unpackPath ? 'disk' : 'source',
+        ),
       );
     };
 
@@ -167,6 +173,17 @@ export async function handleSlice(
         if (ac.signal.aborted) return;
         if (built) entry.gzipIndex = built;
         if (session.unpackPath) entry.unpackPath = session.unpackPath;
+        if (session.residentData && session.header) {
+          const header = (entry.headerCache = session.header);
+          const plane = extractSingleSlice(session.residentData, header, axis, idx, timeIdx);
+          if (!plane) {
+            res.writeHead(416);
+            res.end('Invalid slice or timepoint');
+            return;
+          }
+          reply(plane);
+          return;
+        }
       }
     }
 

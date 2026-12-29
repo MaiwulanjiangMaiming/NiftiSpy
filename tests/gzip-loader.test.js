@@ -5,13 +5,12 @@ const os = require('node:os');
 const path = require('node:path');
 const zlib = require('node:zlib');
 const esbuild = require('esbuild');
+const scratch = require('./helpers/test-scratch')();
 
 const ROOT = path.join(__dirname, '..');
-const OUTFILE = path.join(ROOT, 'dist', 'gzipLoader.node.cjs');
+const OUTFILE = path.join(scratch.dir, 'gzipLoader.node.cjs');
 
-// The extension-host boundary (`vscode`) has no runtime outside VS Code, and
-// this machine can actually resolve the shipped napi binary from `dist/..`.
-// Stub both so the "no native bindings" transports are deterministic.
+// Stub the extension host and native bindings to exercise the fallback transports.
 const VSCODE_STUB = `
   export const env = { remoteName: undefined };
   export const workspace = {
@@ -203,4 +202,23 @@ test('native transports reject when no native bindings are available', async (t)
 
   await assert.rejects(loader.parallelLocalGzLoad({}, file, signal), /unavailable/);
   await assert.rejects(loader.oneshotLocalGzLoad({}, file, signal), /unavailable/);
+});
+
+test('native verification rejects trailing, missing and corrupt bytes, and a missing header', async () => {
+  const { verify } = require('../scripts/verify-parallel');
+  const file = path.join(scratch.dir, 'verification.gz');
+  const raw = Buffer.from([1, 2, 3, 4]);
+  fs.writeFileSync(file, zlib.gzipSync(raw));
+  const valid = {
+    fastDecompressGzipFileAsync: async () => raw,
+    fastDecompressGzipParallelAsync: async () => raw,
+    parseHeader: () => JSON.stringify({ nx: 1, ny: 1, nz: 1 }),
+  };
+  assert.equal(await verify(file, valid), raw.length);
+  for (const method of ['fastDecompressGzipFileAsync', 'fastDecompressGzipParallelAsync']) {
+    for (const output of [raw.subarray(1), Buffer.concat([raw, raw]), Buffer.from([1, 2, 4, 4])]) {
+      await assert.rejects(verify(file, { ...valid, [method]: async () => output }), /byte count|disagrees/);
+    }
+  }
+  await assert.rejects(verify(file, { ...valid, parseHeader: () => 'null' }), /Invalid NIfTI header/);
 });

@@ -2,6 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const esbuild = require('esbuild');
+const scratch = require('./helpers/test-scratch')();
 
 let VolumeRaycaster;
 let ready;
@@ -9,7 +10,7 @@ let ready;
 async function load() {
   if (ready) return ready;
   ready = (async () => {
-    const outfile = path.join(__dirname, '..', 'dist', 'volumeRaycaster.node.cjs');
+    const outfile = path.join(scratch.dir, 'volumeRaycaster.node.cjs');
     await esbuild.build({
       entryPoints: [path.join(__dirname, '..', 'webview/volumeRaycaster.ts')],
       bundle: true,

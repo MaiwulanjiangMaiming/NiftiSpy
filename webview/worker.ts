@@ -1,3 +1,5 @@
+import { RelayDecoder } from './viewer/relayDecode';
+import { projectSlab } from './worker/projection';
 import type { NiiHeader } from './nii-parser';
 import { SliceCacheDB, deriveFileHash, getSliceCacheDB } from './SliceCacheDB';
 import { SliceService } from './worker/slices';
@@ -69,10 +71,22 @@ const transferHost: TransferHost = {
 };
 const transferEngine = new TransferEngine(transferHost);
 
+let relay: RelayDecoder | undefined;
 self.onmessage = async (e: MessageEvent) => {
   const { id, type, url, isGzip, directUrl } = e.data;
   try {
-    if (type === 'loadVolume') {
+    if (type === 'relayStart') {
+      relay = new RelayDecoder((event) => {
+        if (event.type === 'relayComplete') self.postMessage(event, [event.values.buffer as ArrayBuffer]);
+        else if (event.type === 'relayPreview') self.postMessage(event, [event.axial.buffer]);
+        else self.postMessage(event);
+      }, !!e.data.preview);
+      self.postMessage({ type: 'relayReady' });
+    } else if (type === 'relayPart') {
+      relay?.push(e.data.chunk);
+    } else if (type === 'mipStart' || type === 'mipSlab') {
+      projectSlab(e.data);
+    } else if (type === 'loadVolume') {
       const { estimatedBps = 0, estimatedRttMs = 0, priority = 'background' } = e.data;
       setVolumeFetchPriority(priority === 'user' ? 'user' : 'background');
       await transferEngine.handleLoadVolume(

@@ -182,6 +182,8 @@ export interface HostPrefetchPlanInput {
   direction: 1 | -1;
   maxIndex: number;
   maxCount: number;
+  /** Do not walk past this many positions on a warm reversal. */
+  maxDistance?: number;
   /** Decoded plane size (Float32), used for the memory budget. */
   planeBytes: number;
   /** How many decoded bytes may be spent on this prefetch burst. */
@@ -208,7 +210,7 @@ export function planHostPrefetch(input: HostPrefetchPlanInput): number[] {
   let spent = 0;
   // Look further than `count` so cached/in-flight neighbours do not consume
   // the whole window and stop the plan early.
-  const horizon = Math.max(count * 3, count + 4);
+  const horizon = Math.min(input.maxDistance ?? Infinity, Math.max(count * 3, count + 4));
   for (let delta = 1; delta <= horizon && out.length < count; delta++) {
     const neighbour = index + delta * direction;
     if (neighbour < 0 || neighbour > maxIndex) break;

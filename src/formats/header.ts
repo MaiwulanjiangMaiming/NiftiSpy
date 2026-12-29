@@ -168,7 +168,10 @@ export async function fileStamp(paths: string[]): Promise<string | null> {
   if (!materializedCacheEnabled) return null;
   try {
     const stats = await Promise.all(paths.map((p) => fs.promises.stat(p)));
-    return stats.map((st) => `${st.dev}:${st.size}:${st.mtimeMs}:${st.ctimeMs}:${st.ino || 0}`).join('|');
+    // Some network file systems return missing or imprecise inode numbers.
+    return stats
+      .map((st, i) => JSON.stringify([path.resolve(paths[i]), st.dev, st.size, st.mtimeMs, st.ctimeMs, st.ino]))
+      .join('|');
   } catch {
     return null;
   }
@@ -181,6 +184,63 @@ export function isMaterializedCachePath(file: string): boolean {
 /** Materialized files are shared; per-editor cleanup must not delete them. */
 export function tempFilesFor(file: string): string[] {
   return isMaterializedCachePath(file) ? [] : [file];
+}
+
+function rawCacheFile(cacheKey: string): string {
+  return path.join(MATERIALIZED_DIR, createHash('sha256').update(cacheKey).digest('hex') + '.raw');
+}
+
+async function lookupRaw(file: string, bytes: number): Promise<boolean> {
+  const st = await fs.promises.lstat(file);
+  if (!st.isFile() || !privateMode(st) || st.nlink !== 1) throw new Error('Unsafe volume cache entry');
+  if (st.size !== bytes) return false;
+  // Avoid extra metadata writes while rapidly switching between tabs.
+  if (Date.now() - st.mtimeMs > 1000) await fs.promises.utimes(file, new Date(), new Date()).catch(() => {});
+  scheduleMaterializedPrune();
+  return true;
+}
+
+const creating = new Map<string, Promise<string>>();
+
+/** Check the immutable disk payload before reading, inflating or converting the source.
+ * Concurrent editors may share a published result, never a private scratch file.
+ */
+export async function materializeVolume(
+  sources: string[],
+  variant: string,
+  bytes: number,
+  decode: () => Promise<Uint8Array>,
+  initialStamp?: string | null,
+): Promise<string> {
+  const stamp = initialStamp === undefined ? await fileStamp(sources) : initialStamp;
+  if (!stamp || !materializedCacheEnabled || bytes > MATERIALIZED_BUDGET) return writeTempVolume(await decode());
+  const key = variant + ':' + stamp;
+  const pending = creating.get(key);
+  if (pending) {
+    const file = await pending;
+    if (materializedCacheEnabled && isMaterializedCachePath(file)) return file;
+    return writeTempVolume(await decode());
+  }
+  const work = async () => {
+    const file = rawCacheFile(key);
+    try {
+      if ((await isPrivateCacheDirectory()) && (await lookupRaw(file, bytes))) return file;
+    } catch {
+      // A cache miss or unsafe cache entry must not prevent opening the image.
+    }
+    const data = await decode();
+    if (data.byteLength !== bytes) throw new Error('Incorrect materialized volume size');
+    if (materializedCacheEnabled && (await fileStamp(sources)) !== stamp)
+      throw new Error('Volume changed during decoding. Reopen the image.');
+    return writeTempVolume(data, key);
+  };
+  const task = work();
+  creating.set(key, task);
+  try {
+    return await task;
+  } finally {
+    creating.delete(key);
+  }
 }
 
 /** Persist a materialized volume under a private temp directory (or cache). */
@@ -201,17 +261,9 @@ export async function writeTempVolume(data: Uint8Array, cacheKey?: string): Prom
     await fs.promises.mkdir(MATERIALIZED_DIR, { recursive: true, mode: 0o700 });
     // mkdir's mode is ignored if a shared temporary directory already exists.
     if (!(await isPrivateCacheDirectory())) return writeTempVolume(data);
-    const name = createHash('sha256').update(cacheKey).digest('hex');
-    const file = path.join(MATERIALIZED_DIR, `${name}.raw`);
+    const file = rawCacheFile(cacheKey);
     try {
-      const st = await fs.promises.lstat(file);
-      if (!st.isFile() || !privateMode(st) || st.nlink !== 1) return writeTempVolume(data);
-      if (st.size === data.byteLength) {
-        // Touch so LRU keeps recently reopened volumes.
-        await fs.promises.utimes(file, new Date(), new Date()).catch(() => {});
-        scheduleMaterializedPrune();
-        return file;
-      }
+      if (await lookupRaw(file, data.byteLength)) return file;
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
     }
@@ -301,13 +353,11 @@ export async function removeTempVolumes(files: string[] | undefined): Promise<vo
 export function swapBytes(data: Uint8Array, bytes: number): Uint8Array {
   if (bytes < 2) return data;
   const copy = data.byteOffset === 0 && data.byteLength === data.buffer.byteLength ? data : new Uint8Array(data);
-  for (let i = 0; i + bytes <= copy.length; i += bytes) {
-    for (let a = i, b = i + bytes - 1; a < b; a++, b--) {
-      const t = copy[a];
-      copy[a] = copy[b];
-      copy[b] = t;
-    }
-  }
+  const buffer = Buffer.from(copy.buffer, copy.byteOffset, copy.byteLength);
+  if (bytes === 2) buffer.swap16();
+  else if (bytes === 4) buffer.swap32();
+  else if (bytes === 8) buffer.swap64();
+  else throw new Error('unsupported bytes per voxel');
   return copy;
 }
 

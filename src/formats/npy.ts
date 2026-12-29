@@ -1,6 +1,6 @@
 import * as fs from 'fs';
 import { npyHeaderFromLayout, parseNpyLayout, parseNpyVolume } from '../nifti/npyParser';
-import { fileStamp, readFileBytes, readRange, tempFilesFor, writeTempVolume } from './header';
+import { materializeVolume, readFileBytes, readRange, tempFilesFor } from './header';
 import type { ParseOptions, ParsedVolume, VolumeFormat } from './types';
 
 /** NumPy `.npy` arrays (1D–4D). */
@@ -22,12 +22,13 @@ export const npyFormat: VolumeFormat = {
       return { header: npyHeaderFromLayout(layout, layout.voxOffset), dataPath: filePath };
     }
 
-    const parsed = parseNpyVolume(await readFileBytes(filePath));
-    const data = parsed.rawData.subarray(parsed.header.voxOffset);
-    const stamp = await fileStamp([filePath]);
-    const tempPath = await writeTempVolume(data, stamp ? `npy:${stamp}:${layout.descr}` : undefined);
+    const header = npyHeaderFromLayout(layout, 0);
+    const tempPath = await materializeVolume([filePath], 'npy:' + layout.descr, header.volumeBytes, async () => {
+      const parsed = parseNpyVolume(await readFileBytes(filePath));
+      return parsed.rawData.subarray(parsed.header.voxOffset);
+    });
     return {
-      header: { ...parsed.header, voxOffset: 0 },
+      header,
       dataPath: tempPath,
       tempFiles: tempFilesFor(tempPath),
     };

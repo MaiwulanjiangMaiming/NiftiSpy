@@ -31,14 +31,24 @@ export function volumeLayout(h: NiiHeader, available: number, offset = h.voxOffs
   return { ctor, count, bytes };
 }
 
-/** Keep native precision. A swapped or unaligned file needs one aligned copy. */
-export function volumeView(raw: Uint8Array, h: NiiHeader, offset = h.voxOffset): VoxelArray {
+/** Keep native precision. Only the final decoder may consume an exclusively
+ * owned, voxel-only buffer. Borrowed previews and file-backed bytes stay
+ * unchanged even if a byte swap or an alignment copy is necessary. */
+export function volumeView(
+  raw: Uint8Array,
+  h: NiiHeader,
+  offset = h.voxOffset,
+  ownership: 'borrowed' | 'owned' = 'borrowed',
+): VoxelArray {
   const { ctor, count, bytes } = volumeLayout(h, raw.byteLength, offset);
   const start = raw.byteOffset + offset;
   const width = ctor.BYTES_PER_ELEMENT;
   const swap = width > 1 && (h.littleEndian !== false) !== littleHost;
   if (!swap && start % width === 0) return new ctor(raw.buffer as ArrayBuffer, start, count);
-  const copy = new Uint8Array(raw.subarray(offset, offset + bytes));
+  const copy =
+    ownership === 'owned' && start === 0 && raw.buffer instanceof ArrayBuffer && raw.buffer.byteLength === bytes
+      ? new Uint8Array(raw.buffer)
+      : new Uint8Array(raw.subarray(offset, offset + bytes));
   if (swap) {
     for (let base = 0; base < bytes; base += width) {
       for (let i = 0; i < width / 2; i++) {
@@ -55,13 +65,22 @@ export function volumeView(raw: Uint8Array, h: NiiHeader, offset = h.voxOffset):
 export function sampleRange(data: VoxelArray, h: NiiHeader): { min: number; max: number } {
   const slope = h.scl_slope || 1;
   const inter = h.scl_slope ? h.scl_inter || 0 : 0;
+  return sampleValueRange(data.length, h, (i) => data[i] * slope + inter);
+}
+
+/** Keep the same set of sample locations in typed, packed and byte-swapped paths. */
+export function sampleValueRange(
+  length: number,
+  h: NiiHeader,
+  at: (index: number) => number,
+): { min: number; max: number } {
   let min = Infinity,
     max = -Infinity;
   const frame = h.nx * h.ny * h.nz;
-  const step = Math.max(1, Math.floor(data.length / 100000));
-  for (let base = 0; base < data.length; base += frame) {
+  const step = Math.max(1, Math.floor(length / 100000));
+  for (let base = 0; base < length; base += frame) {
     for (let i = base; i < base + frame; i += step) {
-      const v = data[i] * slope + inter;
+      const v = at(i);
       if (!Number.isFinite(v)) continue;
       if (v < min) min = v;
       if (v > max) max = v;

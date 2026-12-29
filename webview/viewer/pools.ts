@@ -1,32 +1,3 @@
-export class Float32Pool {
-  private pool: Float32Array[] = [];
-  private maxSize: number;
-
-  constructor(maxSize: number = 30) {
-    this.maxSize = maxSize;
-  }
-
-  acquire(length: number): Float32Array {
-    for (let i = 0; i < this.pool.length; i++) {
-      if (this.pool[i].length >= length) {
-        const arr = this.pool.splice(i, 1)[0];
-        return arr.subarray(0, length);
-      }
-    }
-    return new Float32Array(length);
-  }
-
-  release(arr: Float32Array): void {
-    if (this.pool.length < this.maxSize) {
-      this.pool.push(arr);
-    }
-  }
-
-  clear(): void {
-    this.pool = [];
-  }
-}
-
 export class BandwidthEstimator {
   private samples: { bytes: number; durationMs: number }[] = [];
   private maxSamples = 10;

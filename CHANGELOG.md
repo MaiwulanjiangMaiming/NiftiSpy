@@ -2,6 +2,37 @@
 
 All notable changes to NiftiSpy will be documented in this file.
 
+## [3.4.1] - 2026-12-29
+
+- Open NPZ, NPY and other host-parsed volumes over the VS Code connection without waiting for port forwarding. For NPZ, prefer a matching array name, then a 3D volume over a thumbnail or affine matrix.
+- Read uncompressed arrays directly, reuse decoded arrays until the source changes and transfer only the selected voxel range.
+- Use cached full-resolution slices first. On seekable sources, request missing slices immediately and reuse pending reads as the user scrolls, reverses direction or changes timepoints. Measurements and exports use exact data.
+- Show a labeled 3D preview once the navigation grid is complete, then replace it with the full projection. Cache recent projections and preserve isolated bright voxels in the default MIP.
+- Cover archive selection, cache invalidation, navigation, transfer cancellation and projection accuracy in regression tests. Remap local build paths in both WebAssembly and native modules.
+
+## [3.4.0] - 2026-12-26
+
+### Viewing and interaction
+
+- Reuse decoded planes and painted pixels across wheel reversals, zoom, pan and window changes. Read adjacent sagittal slices together and combine rapid wheel events into one paint of the latest position.
+- Add a Rust/WebAssembly SIMD pixel kernel and a packed JavaScript fallback. Share one WebGL texture across the three slice views and bound working memory for inactive images.
+- Speed up comparison on matching and parallel grids while retaining the full affine path for rotated and sheared images.
+- Correct MIP coverage on both sides of the volume centre. Move projection into a cancellable worker, reuse the last projection for window changes and select the active 4D frame for automatic contrast.
+
+### Local and native loading
+
+- Sample the resident buffer directly for display limits. Read big-endian samples without copying the whole image and convert the final local buffer in cancellable blocks.
+- Share a checked scalar NIfTI reader between the optional Rust bindings. Correct UInt16 boundary reads, NIfTI-2 affine fields, 4D byte counts and scaling. Cross-check both byte orders and all supported scalar types during native builds.
+- Regenerate macOS bindings with remapped build paths. The webview and host use the shared TypeScript reader for routine image loading.
+
+### Remote-SSH
+
+- Start large raw NIfTI previews with a useful axial plane, group nearby navigation reads and generate bounded navigation grids for additional timepoints. Label partially scanned gzip views and keep measurements and export on exact data.
+- Overlap eligible downloads with scanning, decode streamed blocks in a worker and cancel superseded automatic loads. Isolate retries and preserve explicit full-volume requests.
+- Reserve bounded host memory for seekable gzip reads when disk space is unavailable. Keep the index fallback when a reservation fails.
+- Report request latency, overlapping transfer and decode, and render submission separately in debug mode. Exclude idle time before manual downloads.
+- Add viewer benchmarks and tests for pixel equivalence, projection, cancellation, temporal navigation, truncated streams and memory limits.
+
 ## [3.3.0] - 2026-12-19
 
 ### Remote viewing

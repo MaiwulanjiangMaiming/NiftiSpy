@@ -5,8 +5,10 @@
  * per-axis pan/zoom), so this module receives it through a narrow host
  * interface instead of reaching into viewer globals.
  */
-import { COLORMAPS } from './colormaps';
-import { voxelToWorld, worldToVoxel } from './geometry';
+import { PlanePainter, colorizeComparison, fitCanvas } from './pixels';
+import { resampleParallelGrid } from './parallelGrid';
+import { PlaneCache, objectId } from './planeCache';
+import { geometry, sameVoxelGrid, voxelToWorld, worldToVoxel } from './geometry';
 import { computeFlipsForHeader } from './orientation';
 import type { Axis, VolumeImage } from './types';
 
@@ -56,31 +58,6 @@ export interface CompareRendererHost {
     data: Float32Array,
   ): void;
   extractSliceFromImage(img: VolumeImage, axis: Axis, idx: number): Float32Array;
-}
-
-// ── Compare-mode slice canvas cache ──
-// renderCompareViews re-runs the per-pixel normalize+colormap pass for BOTH
-// images on every scroll frame (renderSliceToTempCanvas x2 per axis).
-// Cache the rendered canvases keyed by image uid + axis + slice index +
-// colormap + window/level so revisited slices blit instantly - the compare
-// counterpart of the single-image sliceRenderCache.
-const imageUidMap = new WeakMap<object, number>();
-let nextImageUid = 1;
-const compareSliceCanvasCache = new Map<string, { canvas: HTMLCanvasElement; timestamp: number }>();
-const COMPARE_CANVAS_CACHE_MAX = 24;
-
-// Overlay slice resample cache (img1 resampled onto img0's grid). Keyed by
-// img1 uid + align transform + axis + slice; FIFO-evicted.
-const overlayResampleCache = new Map<string, Float32Array>();
-const OVERLAY_RESAMPLE_CACHE_MAX = 18;
-
-function getImageUid(img: object): number {
-  let uid = imageUidMap.get(img);
-  if (uid === undefined) {
-    uid = nextImageUid++;
-    imageUidMap.set(img, uid);
-  }
-  return uid;
 }
 
 /**
@@ -147,12 +124,13 @@ function alignedSliceGrid(
 }
 
 export class CompareRenderer {
+  private readonly resampled = new PlaneCache(24 * 1024 * 1024, 18);
+  private readonly painter = new PlanePainter();
   constructor(private readonly host: CompareRendererHost) {}
 
-  /** Drop cached compare canvases and resampled slices (align/size changes). */
   clearCaches(): void {
-    compareSliceCanvasCache.clear();
-    overlayResampleCache.clear();
+    this.painter.clear();
+    this.resampled.clear();
   }
 
   renderCompareViews(changedAxis?: CompareAxis): void {
@@ -172,8 +150,14 @@ export class CompareRenderer {
       sagittal: Math.max(0, Math.min(h1!.nx - 1, Math.round(vx1))),
     };
 
-    const axes: CompareAxis[] = changedAxis ? [changedAxis] : ['axial', 'coronal', 'sagittal'];
+    const sameGrid = !img1.align && sameVoxelGrid(h0, h1);
+    // Side-by-side crosshairs are part of each canvas. A moving cursor
+    // or rotated grid can change both other views as well.
+    const linked = this.host.getLayout() === 'sideBySide' && (this.host.isCrosshairVisible() || !sameGrid);
+    const axes: CompareAxis[] = changedAxis && !linked ? [changedAxis] : ['axial', 'coronal', 'sagittal'];
     for (const axis of axes) {
+      const container = this.host.getCanvases()[axis]?.parentElement;
+      if (!container?.clientWidth || !container.clientHeight) continue;
       const idx0 = axis === 'axial' ? sliceIdx.axial : axis === 'coronal' ? sliceIdx.coronal : sliceIdx.sagittal;
       // Base slice: fall back to the low-res preview while the full volume is
       // still loading (preview slices share the header's native slice dims).
@@ -181,14 +165,14 @@ export class CompareRenderer {
         ? this.host.extractSliceFromImage(img0, axis, idx0)
         : (img0.preview?.[axis] ?? new Float32Array(0));
       // Overlay and pointer values share the reference image's world grid.
-      const resample1 = !!img1.align || this.host.getLayout() === 'overlay';
+      const resample1 = !!img1.align || (!sameGrid && this.host.getLayout() === 'overlay');
       const slice1r = resample1 && img1.data ? this.resampleOverlaySlice(img0, img1, axis, idx0) : null;
       // img1 not yet loaded: skip the layer entirely (overlay), or show its
       // native preview slice in the SBS right half.
       const slice1 = slice1r
         ? slice1r.data
         : img1.data
-          ? this.host.extractSliceFromImage(img1, axis, img1Idx[axis])
+          ? this.host.extractSliceFromImage(img1, axis, sameGrid ? idx0 : img1Idx[axis])
           : (img1.preview?.[axis] ?? new Float32Array(0));
       const w0 = axis === 'sagittal' ? h0!.ny : h0!.nx;
       const h0_ = axis === 'axial' ? h0!.ny : h0!.nz;
@@ -202,56 +186,24 @@ export class CompareRenderer {
       const ph1 = slice1r ? ph0 : axis === 'axial' ? h1!.ny * h1!.dy : h1!.nz * h1!.dz;
 
       if (this.host.getLayout() === 'sideBySide') {
-        this.paintSideBySideSlice(
-          axis,
-          slice0,
-          slice1,
-          w0,
-          h0_,
-          w1,
-          h1_,
-          pw0,
-          ph0,
-          pw1,
-          ph1,
-          img0,
-          img1,
-          idx0,
-          img1Idx[axis],
-        );
+        this.paintSideBySideSlice(axis, slice0, slice1, w0, h0_, w1, h1_, pw0, ph0, pw1, ph1, img0, img1);
       } else {
-        this.paintOverlaySlice(
-          axis,
-          slice0,
-          slice1,
-          w0,
-          h0_,
-          w1,
-          h1_,
-          pw0,
-          ph0,
-          pw1,
-          ph1,
-          img0,
-          img1,
-          idx0,
-          img1Idx[axis],
-        );
+        this.paintOverlaySlice(axis, slice0, slice1, w0, h0_, w1, h1_, pw0, ph0, pw1, ph1, img0, img1);
       }
 
       const overlayLabel = document.getElementById(`overlay-label-${axis}`);
       if (overlayLabel) {
-        overlayLabel.textContent = img1.name;
+        if (overlayLabel.textContent !== img1.name) overlayLabel.textContent = img1.name;
         overlayLabel.style.display = this.host.getLayout() === 'overlay' ? 'block' : 'none';
       }
       const sbsL = document.getElementById(`sbs-l-${axis}`);
       const sbsR = document.getElementById(`sbs-r-${axis}`);
       if (sbsL) {
-        sbsL.textContent = img0.name;
+        if (sbsL.textContent !== img0.name) sbsL.textContent = img0.name;
         sbsL.style.display = this.host.getLayout() === 'sideBySide' ? 'block' : 'none';
       }
       if (sbsR) {
-        sbsR.textContent = img1.name;
+        if (sbsR.textContent !== img1.name) sbsR.textContent = img1.name;
         sbsR.style.display = this.host.getLayout() === 'sideBySide' ? 'block' : 'none';
       }
     }
@@ -261,87 +213,21 @@ export class CompareRenderer {
     }
   }
 
-  private renderSliceToTempCanvas(
-    data: Float32Array,
-    w: number,
-    h: number,
-    imgMin: number,
-    imgMax: number,
-    cmapName: string,
-    useGlobalWindow?: boolean,
-  ): HTMLCanvasElement {
-    const tc = document.createElement('canvas');
-    tc.width = w;
-    tc.height = h;
-    const tctx = tc.getContext('2d')!;
-    const imgData = tctx.createImageData(w, h);
-    const pixels = imgData.data;
-    const cmapFn = COLORMAPS[cmapName] || COLORMAPS.gray;
-    const dataRange = imgMax - imgMin || 1;
-    const n = w * h;
-
-    if (useGlobalWindow) {
-      const { width, level } = this.host.getWindow();
-      const lo = level - width * 0.5;
-      const hi = level + width * 0.5;
-      const range = hi - lo || 1;
-      for (let i = 0; i < n; i++) {
-        const norm = (data[i] - imgMin) / dataRange;
-        const t = Math.max(0, Math.min(1, (norm - lo) / range));
-        const [r, g, b] = cmapFn(t);
-        const idx = i * 4;
-        pixels[idx] = r;
-        pixels[idx + 1] = g;
-        pixels[idx + 2] = b;
-        pixels[idx + 3] = 255;
-      }
-    } else {
-      for (let i = 0; i < n; i++) {
-        const norm = (data[i] - imgMin) / dataRange;
-        const t = Math.max(0, Math.min(1, norm));
-        const [r, g, b] = cmapFn(t);
-        const idx = i * 4;
-        pixels[idx] = r;
-        pixels[idx + 1] = g;
-        pixels[idx + 2] = b;
-        pixels[idx + 3] = 255;
-      }
-    }
-    tctx.putImageData(imgData, 0, 0);
-    return tc;
-  }
-
-  private renderSliceToTempCanvasCached(
-    img: VolumeImage,
-    axis: string,
-    sliceIndex: number,
-    data: Float32Array,
-    w: number,
-    h: number,
-    useGlobalWindow?: boolean,
-  ): HTMLCanvasElement {
+  private raster(layer: string, img: VolumeImage, data: Float32Array, w: number, h: number): HTMLCanvasElement {
     const { width, level } = this.host.getWindow();
-    const key =
-      `${this.host.getTimeIdx?.() ?? 0}:${getImageUid(img)}:${img.data?.byteLength ?? 0}:${axis}:${sliceIndex}:${img.colormap}:` +
-      (useGlobalWindow ? `${width.toFixed(4)}:${level.toFixed(4)}` : 'auto');
-    const hit = compareSliceCanvasCache.get(key);
-    // Dimension guard: if the underlying volume data was replaced in place
-    // (LOD upgrade / reload) the slice geometry changes - a stale canvas would
-    // be blitted stretched. Evict and re-render instead.
-    if (hit && hit.canvas.width === w && hit.canvas.height === h) {
-      hit.timestamp = Date.now();
-      return hit.canvas;
-    }
-    if (hit) compareSliceCanvasCache.delete(key);
-    const tc = this.renderSliceToTempCanvas(data, w, h, img.min, img.max, img.colormap, useGlobalWindow);
-    compareSliceCanvasCache.set(key, { canvas: tc, timestamp: Date.now() });
-    if (compareSliceCanvasCache.size > COMPARE_CANVAS_CACHE_MAX) {
-      const entries = [...compareSliceCanvasCache.entries()].sort((a, b) => a[1].timestamp - b[1].timestamp);
-      for (let i = 0; i < entries.length - COMPARE_CANVAS_CACHE_MAX; i++) {
-        compareSliceCanvasCache.delete(entries[i][0]);
-      }
-    }
-    return tc;
+    const lo = level - width * 0.5;
+    return this.painter.draw(
+      layer,
+      data,
+      w,
+      h,
+      img.colormap,
+      lo,
+      level + width * 0.5 - lo,
+      img.min,
+      img.max,
+      colorizeComparison,
+    );
   }
 
   private resampleOverlaySlice(
@@ -350,17 +236,12 @@ export class CompareRenderer {
     axis: CompareAxis,
     sliceIdx0: number,
   ): { data: Float32Array; w: number; h: number } {
-    // Runs on every scroll frame; cache results per (image pair state, axis,
-    // slice). Invalidate on align change via the explicit clear in
-    // finishRegistration.
+    const h0 = img0.header!;
+    const h1 = img1.header!;
     const aligned = !!img1.align;
-    // Key includes BOTH images' identity (the sample grid is img0's!) and the
-    // data byte length so a preview->full-resolution upgrade naturally
-    // invalidates stale slices.
     const cacheKey =
-      `${this.host.getTimeIdx?.() ?? 0}:${getImageUid(img0)}:${getImageUid(img1)}:` +
-      `${img1.align ? img1.align.m.join(',') : 'native'}:` +
-      `${img1.data ? img1.data.byteLength : 0}:${axis}:${sliceIdx0}`;
+      `${this.host.getTimeIdx?.() ?? 0}:${objectId(h0)}:${objectId(h1)}:${objectId(img1.data!)}:` +
+      `${img1.slope}:${img1.inter}:${img1.align?.m.join(',') ?? 'native'}:${axis}:${sliceIdx0}`;
 
     let outW: number, outH: number;
     let grid: { outW: number; outH: number; stepU: number; stepV: number } | null = null;
@@ -369,7 +250,6 @@ export class CompareRenderer {
       outW = grid.outW;
       outH = grid.outH;
     } else {
-      const h0 = img0.header;
       if (axis === 'axial') {
         outW = h0!.nx;
         outH = h0!.ny;
@@ -382,79 +262,45 @@ export class CompareRenderer {
       }
     }
 
-    const cached = overlayResampleCache.get(cacheKey);
+    const cached = this.resampled.get(cacheKey);
     if (cached) return { data: cached, w: outW, h: outH };
 
-    const h0 = img0.header;
-    const h1 = img1.header;
-    const d0 = img0.data;
-    const d1 = img1.data;
-
     const result = new Float32Array(outW * outH);
-    if (!d0 || !d1) return { data: result, w: outW, h: outH };
-
-    const getVoxel1Lerp = this.sampler(img1);
-    for (let j = 0; j < outH; j++) {
-      for (let i = 0; i < outW; i++) {
-        let vx0: number, vy0: number, vz0: number;
-        if (grid) {
-          // Aligned display grid: fractional img0 voxel coords so consecutive
-          // output pixels advance by a fixed PHYSICAL step (the finer of the
-          // two images' in-plane voxel pitches). img1 is thus sampled at its
-          // native resolution instead of being forced onto img0's grid.
-          const u = i * grid.stepU;
-          const v = j * grid.stepV;
-          if (axis === 'axial') {
-            vx0 = u;
-            vy0 = v;
-            vz0 = sliceIdx0;
-          } else if (axis === 'coronal') {
-            vx0 = u;
-            vy0 = sliceIdx0;
-            vz0 = v;
-          } else {
-            vx0 = sliceIdx0;
-            vy0 = u;
-            vz0 = v;
-          }
-        } else if (axis === 'axial') {
-          vx0 = i;
-          vy0 = j;
-          vz0 = sliceIdx0;
-        } else if (axis === 'coronal') {
-          vx0 = i;
-          vy0 = sliceIdx0;
-          vz0 = j;
-        } else {
-          vx0 = sliceIdx0;
-          vy0 = i;
-          vz0 = j;
-        }
-
-        const [wx, wy, wz] = voxelToWorld(h0!, vx0, vy0, vz0);
-        let vx1: number, vy1: number, vz1: number;
-        if (img1.align) {
-          // Aligned display: sample the ORIGINAL full-resolution moving data
-          // through the stored world->moving-voxel transform (ITK-SNAP style).
-          // The native header mapping is intentionally NOT applied on top.
-          const m = img1.align.m;
-          vx1 = m[0] * wx + m[1] * wy + m[2] * wz + m[3];
-          vy1 = m[4] * wx + m[5] * wy + m[6] * wz + m[7];
-          vz1 = m[8] * wx + m[9] * wy + m[10] * wz + m[11];
-        } else {
-          [vx1, vy1, vz1] = worldToVoxel(h1!, wx, wy, wz);
-        }
-
-        const val = getVoxel1Lerp(vx1, vy1, vz1);
-        result[j * outW + i] = isNaN(val) ? 0 : val;
+    // Resolve matrices and strides once. Keep the original arithmetic
+    // order for the half-voxel boundary and avoid drift on long rows.
+    const forward = geometry(h0).forward;
+    const m = img1.align?.m ?? geometry(h1).inverse.flat();
+    const du = grid?.stepU ?? 1,
+      dv = grid?.stepV ?? 1;
+    if (
+      resampleParallelGrid(result, outW, outH, axis, sliceIdx0, forward, m, du, dv, img1, this.host.getTimeIdx?.() ?? 0)
+    ) {
+      this.resampled.put(cacheKey, result);
+      return { data: result, w: outW, h: outH };
+    }
+    const [a, b, c] = forward;
+    const sample = this.sampler(img1);
+    const sagittal = axis === 'sagittal',
+      axial = axis === 'axial';
+    for (let j = 0, k = 0; j < outH; j++) {
+      const v = j * dv,
+        z = axial ? sliceIdx0 : v;
+      for (let i = 0; i < outW; i++, k++) {
+        const u = i * du;
+        const x = sagittal ? sliceIdx0 : u,
+          y = axial ? v : sagittal ? u : sliceIdx0;
+        const wx = a[0] * x + a[1] * y + a[2] * z + a[3];
+        const wy = b[0] * x + b[1] * y + b[2] * z + b[3];
+        const wz = c[0] * x + c[1] * y + c[2] * z + c[3];
+        const val = sample(
+          m[0] * wx + m[1] * wy + m[2] * wz + m[3],
+          m[4] * wx + m[5] * wy + m[6] * wz + m[7],
+          m[8] * wx + m[9] * wy + m[10] * wz + m[11],
+        );
+        result[k] = Number.isNaN(val) ? 0 : val;
       }
     }
-
-    if (overlayResampleCache.size >= OVERLAY_RESAMPLE_CACHE_MAX) {
-      const firstKey = overlayResampleCache.keys().next().value as string;
-      if (firstKey !== undefined) overlayResampleCache.delete(firstKey);
-    }
-    overlayResampleCache.set(cacheKey, result);
+    this.resampled.put(cacheKey, result);
     return { data: result, w: outW, h: outH };
   }
 
@@ -537,12 +383,9 @@ export class CompareRenderer {
     ph1: number,
     img0: VolumeImage,
     img1: VolumeImage,
-    idx0: number,
-    idx1: number,
   ): void {
     void pw1;
     void ph1;
-    void idx1; // overlay draws both slices on img0's world plane
     const canvas = this.host.getCanvases()[axis as CompareAxis];
     if (!canvas || !data0 || data0.length === 0) return;
 
@@ -573,20 +416,7 @@ export class CompareRenderer {
     cw = Math.floor(cw * zoom);
     ch = Math.floor(ch * zoom);
 
-    const newW = dw * dpr;
-    const newH = dh * dpr;
-    // CSS size MUST be synced every frame (the SBS painter already does this
-    // unconditionally). Gating it on a buffer-size change left stale CSS
-    // dimensions in place whenever the drawing buffer happened to be unchanged
-    // while the layout had moved on - the painted image then appeared shifted
-    // outside the container.
-    canvas.style.width = dw + 'px';
-    canvas.style.height = dh + 'px';
-    if (canvas.width !== newW || canvas.height !== newH) {
-      canvas.width = newW;
-      canvas.height = newH;
-    }
-
+    fitCanvas(canvas, dw, dh, dpr);
     const ctx = canvas.getContext('2d')!;
     ctx.imageSmoothingEnabled = false;
     ctx.fillStyle = '#000';
@@ -604,7 +434,7 @@ export class CompareRenderer {
     const offsetX = flips.flipX ? (imgLeft + cw) * dpr : imgLeft * dpr;
     const offsetY = flips.flipY ? imgTop * dpr : (imgTop + ch) * dpr;
 
-    const tc0 = this.renderSliceToTempCanvasCached(img0, axis, idx0, data0, w0, h0_, true);
+    const tc0 = this.raster('a:' + axis, img0, data0, w0, h0_);
 
     ctx.save();
     ctx.translate(offsetX, offsetY);
@@ -617,7 +447,7 @@ export class CompareRenderer {
     // Both layers use the reference grid, even when resampled at a finer pitch.
     if (data1 && data1.length > 0) {
       const flips1 = flips;
-      const tc1 = this.renderSliceToTempCanvasCached(img1, axis, idx0, data1, w1, h1_, true);
+      const tc1 = this.raster('b:' + axis, img1, data1, w1, h1_);
       const scaleX1 = flips1.flipX ? (-cw * dpr) / w1 : (cw * dpr) / w1;
       const scaleY1 = flips1.flipY ? (ch * dpr) / h1_ : (-ch * dpr) / h1_;
 
@@ -651,8 +481,6 @@ export class CompareRenderer {
     ph1: number,
     img0: VolumeImage,
     img1: VolumeImage,
-    _idx0: number,
-    _idx1: number,
   ): void {
     const canvas = this.host.getCanvases()[axis as CompareAxis];
     // The right half may be absent while img1 is still loading - draw img0 only.
@@ -685,19 +513,12 @@ export class CompareRenderer {
     cw = Math.floor(cw * zoom);
     ch = Math.floor(ch * zoom);
 
-    canvas.style.width = dw + 'px';
-    canvas.style.height = dh + 'px';
-    canvas.width = dw * dpr;
-    canvas.height = dh * dpr;
-
+    fitCanvas(canvas, dw, dh, dpr);
     const ctx = canvas.getContext('2d')!;
     ctx.imageSmoothingEnabled = false;
 
-    const tc0 = this.renderSliceToTempCanvas(data0, w0, h0_, img0.min, img0.max, img0.colormap, true);
-    const tc1 =
-      data1 && data1.length > 0
-        ? this.renderSliceToTempCanvas(data1, w1, h1_, img1.min, img1.max, img1.colormap, true)
-        : null;
+    const tc0 = this.raster('a:' + axis, img0, data0, w0, h0_);
+    const tc1 = data1 && data1.length > 0 ? this.raster('b:' + axis, img1, data1, w1, h1_) : null;
 
     ctx.fillStyle = '#000';
     ctx.fillRect(0, 0, canvas.width, canvas.height);
@@ -758,7 +579,6 @@ export class CompareRenderer {
     ctx.stroke();
 
     if (this.host.isCrosshairVisible() && img0.header) {
-      const h0 = img0.header;
       const sliceIdx = this.host.getSliceIdx();
       const cursorX = sliceIdx.sagittal;
       const cursorY = sliceIdx.coronal;
@@ -774,6 +594,7 @@ export class CompareRenderer {
         sliceX0 = cursorY;
         sliceY0 = cursorZ;
       }
+      const h0 = img0.header!;
       const nx0 = axis === 'sagittal' ? h0.ny : h0.nx;
       const ny0 = axis === 'sagittal' ? h0.nz : axis === 'coronal' ? h0.nz : h0.ny;
       const cx0 = sliceX0 / (nx0 - 1 || 1);

@@ -1,16 +1,20 @@
+import * as fs from 'fs';
 import * as zlib from 'zlib';
+import { promisify } from 'util';
+import { compressedHeader } from './compressed';
 import {
   DATATYPE_BYTES,
   ensureLittleEndian,
-  fileStamp,
+  materializeVolume,
   makeNiftiHeader,
   readFileBytes,
   tempFilesFor,
-  writeTempVolume,
+  readRange,
 } from './header';
 import type { ParseOptions, ParsedVolume, VolumeFormat } from './types';
 
 const MGH_HEADER_SIZE = 284;
+const gunzip = promisify(zlib.gunzip);
 
 /** FreeSurfer MGH / MGZ surfaces + volumes (all big-endian). */
 export const mghFormat: VolumeFormat = {
@@ -18,11 +22,11 @@ export const mghFormat: VolumeFormat = {
   label: 'FreeSurfer MGH/MGZ',
   extensions: ['.mgh', '.mgz'],
   async parse(filePath: string, opts: ParseOptions): Promise<ParsedVolume> {
-    const source = await readFileBytes(filePath);
-    // Detect gzip by magic, not by extension: virtual-FS materialization and
-    // Remote-SSH paths can carry arbitrary names.
+    // Probe only the fixed header before a cache lookup, including for MGZ.
+    const source = await readRange(filePath, 0, MGH_HEADER_SIZE);
     const isGzip = source.length > 1 && source[0] === 0x1f && source[1] === 0x8b;
-    const raw = isGzip ? gunzip(source) : source;
+    const { size } = await fs.promises.stat(filePath);
+    const raw = isGzip ? await compressedHeader(filePath, 0, size, 'gzip', MGH_HEADER_SIZE) : source;
     if (raw.length < MGH_HEADER_SIZE) throw new Error('truncated MGH header');
 
     const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
@@ -59,12 +63,6 @@ export const mghFormat: VolumeFormat = {
       sform = [0, 1, 2].map((r) => [a[r][0], a[r][1], a[r][2], origin[r]]);
     }
 
-    const payload = raw.subarray(MGH_HEADER_SIZE);
-    const expected = nx * ny * nz * nt * bytesPerVoxel;
-    if (payload.length < expected) throw new Error('truncated MGH voxel data');
-    // MGH stores big-endian voxels; the renderer and GPU expect little-endian.
-    const little = ensureLittleEndian(payload.subarray(0, expected), bytesPerVoxel);
-
     const header = makeNiftiHeader({
       nx,
       ny,
@@ -79,9 +77,17 @@ export const mghFormat: VolumeFormat = {
       descrip: `FreeSurfer ${isGzip ? 'MGZ' : 'MGH'} type ${type}`,
       units: 2, // millimetres
     });
-    if (opts.memory) return { header, rawData: little };
-    const stamp = await fileStamp([filePath]);
-    const tempPath = await writeTempVolume(little, stamp ? `mgh:${stamp}:${type}` : undefined);
+    const end = MGH_HEADER_SIZE + header.volumeBytes;
+    if (!isGzip && end > size) throw new Error('truncated MGH voxel data');
+    const decode = async () => {
+      const bytes = isGzip
+        ? (await gunzip(await readFileBytes(filePath))).subarray(MGH_HEADER_SIZE, end)
+        : await readRange(filePath, MGH_HEADER_SIZE, end);
+      if (bytes.length !== header.volumeBytes) throw new Error('truncated MGH voxel data');
+      return ensureLittleEndian(bytes, bytesPerVoxel);
+    };
+    if (opts.memory) return { header, rawData: await decode() };
+    const tempPath = await materializeVolume([filePath], 'mgh:' + type, header.volumeBytes, decode);
     return { header, dataPath: tempPath, tempFiles: tempFilesFor(tempPath) };
   },
 };
@@ -101,9 +107,4 @@ function mghDatatype(type: number): number {
     default:
       throw new Error(`unsupported MGH voxel type ${type}`);
   }
-}
-
-function gunzip(data: Uint8Array): Uint8Array {
-  const out = zlib.gunzipSync(data);
-  return new Uint8Array(out.buffer, out.byteOffset, out.byteLength);
 }

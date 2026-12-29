@@ -285,15 +285,12 @@ void main() {
     // R32F only accepts FLOAT data. Apply the affine intensity conversion
     // before rounding a high-precision source to the display texture.
     let f32: Float32Array;
-    if (data instanceof Float32Array) {
-      f32 = slope === 1 && inter === 0 ? data : Float32Array.from(data, (v) => v * slope + inter);
-    } else {
+    if (data instanceof Float32Array && slope === 1 && inter === 0) f32 = data;
+    else if (slope === 1 && inter === 0) f32 = new Float32Array(data);
+    else {
+      // Avoid allocating a boxed intermediate list for a scaled f32 volume.
       f32 = new Float32Array(data.length);
-      if (slope === 1 && inter === 0) {
-        for (let i = 0; i < data.length; i++) f32[i] = data[i];
-      } else {
-        for (let i = 0; i < data.length; i++) f32[i] = data[i] * slope + inter;
-      }
+      for (let i = 0; i < data.length; i++) f32[i] = data[i] * slope + inter;
     }
 
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);

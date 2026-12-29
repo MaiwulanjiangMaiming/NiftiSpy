@@ -7,7 +7,7 @@ export { voxelAffine, spatialUnitToMm } from '../../src/nifti/affine';
 // distinct headers. Cache both directions for the inner overlay sampling loop.
 const transforms = new WeakMap<NiiHeader, { forward: Affine; inverse: Affine }>();
 
-function geometry(h: NiiHeader) {
+export function geometry(h: NiiHeader) {
   const cached = transforms.get(h);
   if (cached) return cached;
   const forward = voxelAffine(h);
@@ -58,4 +58,13 @@ export function voxelRectangleArea(h: NiiHeader, p0: Point3, p1: Point3, p2: Poi
   const a = voxelToWorld(h, ...p1).map((v, i) => v - origin[i]);
   const b = voxelToWorld(h, ...p2).map((v, i) => v - origin[i]);
   return Math.hypot(a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]);
+}
+
+/** Matrix equality includes offsets, units, anisotropy, rotations and shear. */
+export function sameVoxelGrid(a: NiiHeader, b: NiiHeader): boolean {
+  if (a === b) return true;
+  if (a.nx !== b.nx || a.ny !== b.ny || a.nz !== b.nz) return false;
+  const x = geometry(a).forward,
+    y = geometry(b).forward;
+  return x.every((row, i) => row.every((v, j) => v === y[i][j]));
 }

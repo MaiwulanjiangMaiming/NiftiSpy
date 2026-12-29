@@ -44,7 +44,11 @@ export async function encodePreviewFrame(
   sliceIdx?: { axial: number; coronal: number; sagittal: number },
 ): Promise<PreviewFramePayload> {
   const encoded = encodePreviewBinary(header, slices, min, max, sliceIdx);
-  const frame = standalone(encoded);
+  return encodePreviewBytes(standalone(encoded));
+}
+
+/** Standalone bytes only. Never transmit an adjacent view of a cache file. */
+export async function encodePreviewBytes(frame: ArrayBuffer): Promise<PreviewFramePayload> {
   if (frame.byteLength < 32 * 1024) return { frame, gzip: false };
   try {
     const compressed = await gzipAsync(Buffer.from(frame), { level: 1 });

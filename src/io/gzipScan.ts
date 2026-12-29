@@ -1,4 +1,5 @@
 import * as fs from 'fs';
+import { readResidentGzip, type ReserveMemory, type ResidentGzip } from './residentGzip';
 import { basename } from 'path';
 import { serialize, deserialize } from 'v8';
 import { createHash } from 'crypto';
@@ -13,7 +14,7 @@ const MAX_LOD_BYTES = 3 * 1024 ** 2;
 
 // Sample from voxel (0,0,0) of the first frame. Keep the original floor
 // convention so any power-of-two level can be coarsened without re-sampling.
-function lodFactorFor(h: NiiHeader): number {
+export function lodFactorFor(h: NiiHeader): number {
   for (const f of [2, 4, GZIP_LOD_FACTOR, 16, 32]) {
     const n = (v: number) => Math.max(1, Math.floor(v / f));
     if (4 * n(h.nx) * n(h.ny) * n(h.nz) <= MAX_LOD_BYTES) return f;
@@ -54,6 +55,9 @@ function lodHeader(h: NiiHeader, factor: number, nx: number, ny: number, nz: num
 }
 
 export interface GzipOrthoPreview {
+  scannedRows?: number;
+  progressGrid?: ReturnType<typeof scanNavigationPrefix>;
+  gridOnly?: boolean;
   header: NiiHeader;
   axial: Float32Array;
   coronal: Float32Array;
@@ -74,6 +78,30 @@ export interface GzipLodVolume {
   outNz: number;
   min: number;
   max: number;
+}
+
+/**
+ * Interactive orthogonal preview, drawn only from completed z rows.
+ * Subsample the existing grid in RAM without a second file pass.
+ * Keep this message small next to the bulk download on a narrow link.
+ */
+export function scanNavigationPrefix(lod: GzipLodVolume, scannedRows: number, early = false) {
+  for (let stride = 1; lod.factor * stride <= 32; stride *= 2) {
+    const factor = lod.factor * stride;
+    const outNx = Math.max(1, Math.floor(lod.outNx / stride));
+    const outNy = Math.max(1, Math.floor(lod.outNy / stride));
+    const outNz = Math.max(1, Math.floor(lod.outNz / stride));
+    const rows = Math.min(outNz, Math.ceil(scannedRows / factor));
+    if (rows < 1 || rows >= outNz) return;
+    if (4 * outNx * outNy * rows > (early ? 96 : 192) * 1024) continue;
+    const data = new Float32Array(outNx * outNy * rows);
+    for (let z = 0, k = 0; z < rows; z++)
+      for (let y = 0; y < outNy; y++) {
+        const base = (z * stride * lod.outNy + y * stride) * lod.outNx;
+        for (let x = 0; x < outNx; x++) data[k++] = lod.volume[base + x * stride];
+      }
+    return { factor, outNx, outNy, outNz, rows, data: data.buffer };
+  }
 }
 
 interface Deferred<T> {
@@ -105,6 +133,14 @@ export class GzipScanSession {
   lod: GzipLodVolume | null = null;
   index: GzipIndex | null = null;
   unpackPath: string | null = null;
+  private resident?: ResidentGzip;
+  get residentData(): Uint8Array | undefined {
+    return this.resident?.data;
+  }
+  private releaseResident() {
+    this.resident?.release();
+    this.resident = undefined;
+  }
   readonly z0: Promise<GzipOrthoPreview>;
   readonly ortho: Promise<GzipOrthoPreview>;
   readonly done: Promise<GzipIndex | null>;
@@ -146,7 +182,7 @@ export class GzipScanSession {
     fsPath: string,
     signal?: AbortSignal,
     onProgress?: (pct: number) => void,
-    options: GzipCacheOptions = {},
+    options: GzipCacheOptions & { reserveMemory?: ReserveMemory } = {},
   ): GzipScanSession {
     // Share the actual preview collector and fallback index, not just the final
     // disk pathname. A panel closing releases only its own interest in the scan.
@@ -185,12 +221,20 @@ export class GzipScanSession {
     this.consumers.add(consumer);
     const detach = () => {
       this.consumers.delete(consumer);
-      if (!this.completed && this.consumers.size === 0) this.controller.abort();
+      if (!this.consumers.size) {
+        if (!this.completed) this.controller.abort();
+        this.releaseResident();
+      }
     };
     if (signal?.aborted) return detach();
     if (signal && this.unpackPath) pinGzipCache(this.unpackPath, signal);
     signal?.addEventListener('abort', detach, { once: true });
     void this.done.then(() => {
+      // Hold the reservation only while one of its owning panels is open.
+      if (this.resident && signal && !signal.aborted) {
+        consumer.progress = undefined;
+        return;
+      }
       signal?.removeEventListener('abort', detach);
       detach();
     });
@@ -223,19 +267,42 @@ export class GzipScanSession {
     fsPath: string,
     signal?: AbortSignal,
     onProgress?: (pct: number) => void,
-    options: GzipCacheOptions = {},
+    options: GzipCacheOptions & { reserveMemory?: ReserveMemory } = {},
   ): Promise<void> {
     let collector = new NiftiInflateCollector();
+    const started = Date.now();
     let lastPublished = 0,
+      earlyPublished = false,
       centerPublished = false;
     const step = () => {
       if (collector.header) this.header = collector.header;
       if (collector.axial0 && !this.z0Settled) this.settleZ0(collector.snapshot(true));
       const now = Date.now();
+      // A long scan need not reach the centre before orthogonal scrolling.
+      // Send only the sampled prefix here. The first full-size orthogonal
+      // planes follow at the centre, and the final frame follows validation.
+      if (
+        !earlyPublished &&
+        !collector.centerReady &&
+        collector.axial0 &&
+        collector.lod &&
+        this.header &&
+        this.header.volumeBytes >= 64 * 1024 ** 2 &&
+        collector.rows * 5 >= this.header.nz &&
+        collector.rows * 3 <= this.header.nz &&
+        now - started >= 100
+      ) {
+        earlyPublished = true;
+        const grid = scanNavigationPrefix(collector.lod, collector.rows, true);
+        if (grid) this.publish({ ...collector.snapshot(true), gridOnly: true, progressGrid: grid });
+      }
       if (collector.centerReady && (!centerPublished || now - lastPublished >= 500) && !collector.orthoComplete) {
         const h = collector.header;
         if (h && 4 * (h.nx * h.ny + h.nx * h.nz + h.ny * h.nz) <= 4 * 1024 ** 2) {
-          this.publish(collector.snapshot(false));
+          const frame = collector.snapshot(false);
+          if (!centerPublished && collector.lod && h.volumeBytes >= 64 * 1024 * 1024)
+            frame.progressGrid = scanNavigationPrefix(collector.lod, frame.scannedRows!);
+          this.publish(frame);
           lastPublished = now;
           centerPublished = true;
         }
@@ -266,6 +333,23 @@ export class GzipScanSession {
         this.doneDefer.resolve(null);
         return;
       }
+      // A diskless host can serve all axes directly from the same verified
+      // scan. The independent host memory budget is shared by all panels.
+      if (options.reserveMemory && [...this.consumers].some((c) => !!c.signal)) {
+        collector = new NiftiInflateCollector();
+        collector.onSlice = step;
+        this.resident = await readResidentGzip(fsPath, options.reserveMemory, consume, signal, onProgress);
+        if (this.resident) {
+          if (this.sourceStamp && scanStamp(await fs.promises.stat(fsPath)) !== this.sourceStamp)
+            throw new Error('Source changed during gzip scan');
+          signal?.throwIfAborted();
+          if (!collector.orthoComplete) throw new Error('Incomplete NIfTI volume');
+          this.finishCollector(collector);
+          this.completed = true;
+          this.doneDefer.resolve(null);
+          return;
+        }
+      }
       // Read-only / quota-limited hosts retain the gzip checkpoint fallback.
       collector = new NiftiInflateCollector();
       collector.onSlice = step;
@@ -281,6 +365,7 @@ export class GzipScanSession {
       this.completed = true;
       this.doneDefer.resolve(this.index);
     } catch (err) {
+      this.releaseResident();
       this.failed = !signal?.aborted;
       this.index = null;
       this.unpackPath = null;
@@ -461,6 +546,9 @@ class NiftiInflateCollector {
   centerReady = false;
   onSlice?: () => void;
   private axialIndex = 0;
+  get rows(): number {
+    return this.z;
+  }
 
   private readonly prefix = Buffer.alloc(544);
   private scratch?: Buffer;
@@ -529,6 +617,7 @@ class NiftiInflateCollector {
     const { nx, ny, nz } = header;
     return {
       header,
+      scannedRows: this.z,
       axial: this.axial0 || new Float32Array(nx * ny),
       coronal: axialOnly
         ? new Float32Array(0)
@@ -678,27 +767,78 @@ export async function previewFromGzipIndex(
 }
 
 export async function extractStridedVolumeFromFile(
-  file: string,
+  file: string | Uint8Array,
   header: NiiHeader,
   factor: number,
   signal?: AbortSignal,
+  time = 0,
 ): Promise<GzipLodVolume> {
-  const f = Math.max(2, Math.min(32, factor));
+  signal?.throwIfAborted();
+  if (!Number.isInteger(time) || time < 0 || time >= (header.nt || 1)) throw new Error('Invalid navigation frame');
+  const f = Math.max(2, Math.min(32, Math.floor(factor) || GZIP_LOD_FACTOR));
   const outNx = Math.max(1, Math.floor(header.nx / f)),
     outNy = Math.max(1, Math.floor(header.ny / f)),
     outNz = Math.max(1, Math.floor(header.nz / f));
-  const volume = new Float32Array(outNx * outNy * outNz);
+  const count = outNx * outNy * outNz;
+  if (!Number.isSafeInteger(count) || count * 4 > MAX_LOD_BYTES) throw new Error('Navigation grid exceeds budget');
+  const { nx, ny, nz, bytesPerVoxel: bpv } = header;
+  const frameStart = header.voxOffset + timepointByteOffset(header, time);
+  const frameEnd = frameStart + nx * ny * nz * bpv;
+  const step = f * bpv;
+  const stride = nx * step;
+  // Read closely spaced samples together, but do not turn sparse rows on a
+  // remote filesystem into megabytes of unused I/O. Never bridge a z gap.
+  const cap = 1024 * 1024;
+  const cols = Math.min(outNx, 1 + Math.floor((cap - bpv) / step));
+  const width = (cols - 1) * step + bpv;
+  const sparse = stride - width > 8192 || stride > Math.max(4096, width * 8 + step * 2);
+  const rows = sparse ? 1 : Math.min(outNy, 1 + Math.floor((cap - width) / stride));
+  const volume = new Float32Array(count);
   let min = Infinity,
     max = -Infinity;
-  for (let z = 0; z < outNz; z++) {
-    const plane = await extractLocalSlice(file, header, 'axial', z * f, 0, f, signal);
-    if (!plane) throw new Error('Incomplete low-resolution cache');
-    volume.set(plane, z * outNx * outNy);
-    for (const v of plane) {
-      if (!Number.isFinite(v)) continue;
-      min = Math.min(min, v);
-      max = Math.max(max, v);
+  const fd = typeof file === 'string' ? await fs.promises.open(file, 'r') : undefined;
+  try {
+    const source = typeof file === 'string' ? undefined : file;
+    const size = source?.byteLength ?? (await fd!.stat()).size;
+    if (!Number.isSafeInteger(frameEnd) || frameEnd > size) throw new Error('Truncated NIfTI voxel data');
+    const bytes = source ?? Buffer.allocUnsafe((rows - 1) * stride + width);
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    for (let z = 0; z < outNz; z++) {
+      const start = frameStart + z * ny * stride;
+      for (let y = 0; y < outNy; y += rows) {
+        const n = Math.min(rows, outNy - y);
+        for (let x = 0; x < outNx; x += cols) {
+          signal?.throwIfAborted();
+          const m = Math.min(cols, outNx - x);
+          const pos = start + y * stride + x * step;
+          if (fd) {
+            const length = (n - 1) * stride + (m - 1) * step + bpv;
+            for (let read = 0; read < length; ) {
+              const { bytesRead } = await fd.read(bytes, read, length - read, pos + read);
+              signal?.throwIfAborted();
+              if (!bytesRead) throw new Error('Truncated NIfTI voxel data');
+              read += bytesRead;
+            }
+          }
+          for (let r = 0; r < n; r++) {
+            const row = (fd ? 0 : pos) + r * stride;
+            const dest = (z * outNy + y + r) * outNx + x;
+            for (let i = 0; i < m; i++) {
+              const v = Math.fround(decodeVoxel(bytes, row + i * step, header, view));
+              volume[dest + i] = v;
+              if (Number.isFinite(v)) {
+                if (v < min) min = v;
+                if (v > max) max = v;
+              }
+            }
+          }
+        }
+      }
+      if (!fd && (z & 7) === 7) await new Promise<void>((resolve) => setImmediate(resolve));
     }
+    signal?.throwIfAborted();
+  } finally {
+    await fd?.close();
   }
   const loHeader = lodHeader(header, f, outNx, outNy, outNz);
   if (!Number.isFinite(min)) min = 0;

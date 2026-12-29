@@ -4,6 +4,7 @@
  * or changing the extension. Run: node benchmarks/remote-gzip-profile.js 64 256
  * Uses synthetic uint16 NIfTI data; timings are local, not SSH measurements.
  */
+const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const Module = require('node:module');
@@ -110,6 +111,38 @@ async function main() {
   results.coldOrthoFromOpenMs = +(performance.now() - start).toFixed(2);
   await session.done;
   results.seekableCachePath = session.unpackPath;
+  const factor = prod.lodFactorFor(ortho.header);
+  if (factor && session.lod) {
+    const grid = await measure('rawNavigationGrid', () =>
+      prod.extractStridedVolumeFromFile(nii, ortho.header, factor),
+    );
+    assert.deepEqual(grid.volume, session.lod.volume);
+    results.navigation = { factor, bytes: grid.volume.byteLength, matchesStreamedGrid: true };
+  }
+  if (results.rawBytes <= 512 * 1024 ** 2) {
+    const controller = new AbortController();
+    try {
+      const started = performance.now();
+      const diskless = prod.GzipScanSession.start(gz, controller.signal, undefined, {
+        budgetBytes: 0,
+        reserveMemory: bytes => bytes <= results.rawBytes ? () => {} : undefined,
+      });
+      const progress = [];
+      diskless.subscribe(frame => {
+        progress.push({
+          ms: +(performance.now() - started).toFixed(2),
+          scannedRows: frame.scannedRows,
+          prefixBytes: frame.progressGrid?.data.byteLength || 0,
+        });
+      });
+      await measure('disklessScan', () => diskless.done);
+      assert.equal(diskless.residentData?.byteLength, results.rawBytes);
+      assert.deepEqual((await diskless.ortho).sagittal, ortho.sagittal);
+      results.disklessProgress = progress;
+    } finally {
+      controller.abort();
+    }
+  }
   const index = await measure('fallbackIndexBuild', () => prod.GzipIndex.buildIndex(gz));
   await prod.saveCachedIndex(gz, index);
   results.indexEntries = index.entries.length;
@@ -150,6 +183,10 @@ async function main() {
   await proxy.start();
   try {
     const url = proxy.registerFile({ scheme: 'file', fsPath: nii, toString: () => `file://${nii}` });
+    const id = url.split('/').pop();
+    const first = await measure('rawInitialPreview', () => proxy.extractPreviewForWebview(id, undefined, true));
+    assert.deepEqual(first.slices.axial, ortho.axial);
+    results.rawAxialFirst = !!first.axialFirst;
     const sliceUrl = url.replace('/file/', '/slice/') + `/axial/${Math.floor(nz / 2)}`;
     const bytes = [];
     const encodings = [];

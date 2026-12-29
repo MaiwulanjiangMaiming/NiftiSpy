@@ -21,10 +21,13 @@ export function toGpuTypedArray(data: TypedArray): GpuTypedArray {
 export type Axis = 'axial' | 'coronal' | 'sagittal';
 
 export interface VolumeImage {
+  configuredAt?: number;
+  previewAt?: number;
   loadId?: string;
   sourceVersion?: string;
   route?: { entryId: string; hostOnly: boolean; token: string; gzip: boolean; fileSize: number; identity: string };
   navigation?: NavigationVolume;
+  scanningGrid?: NavigationVolume;
   previewIndex?: Record<Axis, number>;
   time?: number;
   header: NiiHeader | null;

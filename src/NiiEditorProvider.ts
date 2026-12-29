@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import * as path from 'path';
 import * as fs from 'fs';
 import * as os from 'os';
-import { remoteIdentity, forwardProxyUrl } from './proxy/remoteDispatch';
+import { remoteIdentity } from './proxy/remoteDispatch';
 import { localFilePath } from './proxy/types';
 import { LocalFileProxy } from './LocalFileProxy';
 import { disposeHostSliceAgent, fetchHostSlice } from './proxy/hostRelay';
@@ -11,44 +11,43 @@ import { LoadQueue } from './editor/loadQueue';
 import { computeVoxelStats } from './editor/stats';
 import { buildViewerHtml } from './editor/html';
 import { LocalVolumeLoader, type RemoteHttpFallback } from './editor/localLoader';
-import { VolumeCache } from './VolumeCache';
+import { VolumeCache, type CachedVolume } from './VolumeCache';
+import { volumeLayout } from './nifti/voxelData';
+import { SLICE_MODE_MIN_BYTES } from './volumePolicy';
 import { getNativeBindings, setNativeAccelerationPolicy } from './nativeBridge';
 import type { NiiHeader } from './nifti/headerParser';
 import { prepareParsedPayload } from './formats/payload';
 import { findVolumeFormat, VOLUME_EXTENSIONS } from './formats/registry';
-import { removeTempVolumes, writeTempVolume, setMaterializedCacheEnabled } from './formats/header';
+import { readRange, removeTempVolumes, writeTempVolume, setMaterializedCacheEnabled } from './formats/header';
 import type { ParsedVolume, VolumeFormat } from './formats/types';
 import { isWanRemote, shouldUseSliceMode } from './remoteEnv';
 import { resolveAnalyzePair, isAnalyzeHeaderPath } from './io/analyzePair';
 import { errorMessage, isAbortError } from './errors';
 
-interface PerfTiming {
-  fsToFirstData?: number;
-  headerParse?: number;
-  previewReady?: number;
-  totalDecompress?: number;
-  statsCompute?: number;
-  nativeDecompress?: number;
-  postMessageSync?: number;
-  decompressedBytes?: number;
-  nativeBackend?: string;
-}
-
-interface PerfExt {
-  stream?: PerfTiming;
-  isRemoteSSH?: boolean;
-  totalLoad?: number;
-  downcastOrStats?: number;
-  cacheSet?: number;
-  postMessageSync?: number;
-}
-
 interface PerfReportMessage {
-  fileName?: string;
+  format?: string;
   isGzip?: boolean;
   voxelBytes: number;
   viewSetupMs?: number;
-  ext?: PerfExt;
+  relay?: {
+    previewMs?: number;
+    waitMs?: number;
+    transferDecodeMs: number;
+    requestMs?: number;
+    autoMs?: number;
+  };
+  ext?: {
+    isRemoteSSH?: boolean;
+    totalLoad?: number;
+    downcastOrStats?: number;
+    cacheSet?: number;
+    stream?: {
+      headerParse?: number;
+      totalDecompress?: number;
+      statsCompute?: number;
+      nativeBackend?: string;
+    };
+  };
 }
 
 /** Cap for the on-disk webview trace; stops writing instead of growing forever. */
@@ -75,7 +74,7 @@ export class NiiEditorProvider implements vscode.CustomReadonlyEditorProvider {
   // blocked, CSP, tunnel hiccup), it reports back and we fall back to the
   // chunked postMessage transfer from this stashed context.
   private readonly remoteHttpFallbacks = new Map<string, RemoteHttpFallback>();
-  private readonly pendingFallbacks = new Set<string>();
+  private readonly pendingFallbacks = new Map<string, { id?: number; controller: AbortController }>();
   private loadIdCounter = 0;
   private readonly loader: LocalVolumeLoader;
 
@@ -276,9 +275,8 @@ export class NiiEditorProvider implements vscode.CustomReadonlyEditorProvider {
     const timeIdx = Math.max(0, Math.floor(Number(msg.timeIdx) || 0));
     const transport = Math.max(1, Math.min(2, Math.floor(Number(msg.transport) || 1)));
     const prefetch = !!msg.prefetch;
-    // A gzip source without the seekable disk cache can only answer a
-    // coronal/sagittal plane by inflating the whole stream. Report that so the
-    // webview does not prefetch several of those expensive planes.
+    // Cross-axis reads are expensive on indexed gzip. Once the volume
+    // is seekable on disk or in RAM, normal prefetch can resume.
     const entry = this.proxy?.getEntry(entryId);
     const entrySource = entry ? (entry.dataUri || entry.uri).toString() : '';
     const slowCandidate = transport >= 2 && axis !== 'axial' && /\.gz(?:$|[?#])/i.test(entrySource);
@@ -330,9 +328,8 @@ export class NiiEditorProvider implements vscode.CustomReadonlyEditorProvider {
           wireBytes: result.encodedBytes,
           serverTiming: result.serverTiming,
           // Decide after the fetch: a scan that completed while this request
-          // waited may have produced the seekable disk cache, making the next
-          // planes cheap enough to prefetch.
-          slow: slowCandidate && !entry?.unpackPath,
+          // waited may have made the following planes cheap to prefetch.
+          slow: slowCandidate && !entry.unpackPath && !entry.gzipScan?.residentData,
         });
       } else {
         if (result.format !== 'f32' || result.gzip) {
@@ -379,102 +376,42 @@ export class NiiEditorProvider implements vscode.CustomReadonlyEditorProvider {
   }
 
   private handlePerfReport(msg: PerfReportMessage): void {
-    try {
-      const ext = msg.ext || {};
-      const stream = ext.stream || {};
-      const voxelMB = ((msg.voxelBytes || 0) / (1024 * 1024)).toFixed(1);
-      const envTag = ext.isRemoteSSH ? ' [Remote-SSH]' : '';
-      const lines: string[] = [];
-      lines.push('┌─────────────────────────────────────────────────────────────┐');
-      lines.push(`│ NiftiSpy Load Performance Report  —  ${new Date().toLocaleTimeString()}${envTag}`);
-      lines.push(`│ Format: ${msg.isGzip ? '.nii.gz' : '.nii'}   Voxel data: ${voxelMB} MB`);
-      lines.push('├─────────────────────────────────────────────────────────────┤');
-      lines.push('│ EXTENSION HOST (Node.js)');
-      if (msg.isGzip && Object.keys(stream).length > 0) {
-        // Four backends: streaming (zlib, no nativeBackend field),
-        //                gunzipSync (system zlib, nativeBackend='system-zlib'),
-        //                libdeflate (native single-core oneshot, nativeBackend='libdeflate'),
-        //                rusty-rapidgzip (native multi-core libdeflate-based speculative parallel,
-        //                                 nativeBackend='rusty-rapidgzip').
-        const backendName = stream.nativeBackend; // undefined | 'system-zlib' | 'libdeflate' | 'rusty-rapidgzip'
-        const isStream = backendName === undefined;
-        const isLibdeflate = backendName === 'libdeflate';
-        const isParallel = backendName === 'rusty-rapidgzip';
-        const tag = isStream ? '[stream]' : isParallel ? '[parallel]' : isLibdeflate ? '[libdeflate]' : '[gunzip]';
-        const backendSuffix = !isStream ? ` (${backendName})` : '';
-        lines.push(`│   ${tag} fs read            : ${stream.fsToFirstData ?? '?'} ms${backendSuffix}`);
-        if (isStream) {
-          lines.push(`│   ${tag} header parse      : ${stream.headerParse ?? '?'} ms`);
-          lines.push(`│   ${tag} → preview ready   : ${stream.previewReady ?? '?'} ms (z=0 slice sent early)`);
-          lines.push(`│   ${tag} total decompress  : ${stream.totalDecompress ?? '?'} ms (fs read + gunzip)`);
-          lines.push(`│   ${tag} stats (min/max)   : ${stream.statsCompute ?? '?'} ms`);
-        } else if (isParallel) {
-          lines.push(`│   ${tag} header parse      : ${stream.headerParse ?? '?'} ms`);
-          lines.push(`│   ${tag} → preview ready   : ${stream.previewReady ?? '?'} ms (after parallel decompress)`);
-          lines.push(
-            `│   ${tag} parallel decompress: ${stream.nativeDecompress ?? '?'} ms (mmap + rusty-rapidgzip, all cores)`,
-          );
-          lines.push(`│   ${tag} total decompress  : ${stream.totalDecompress ?? '?'} ms (Rust worker thread)`);
-          lines.push(`│   ${tag} stats (min/max)   : ${stream.statsCompute ?? '?'} ms`);
-        } else if (isLibdeflate) {
-          lines.push(`│   ${tag} header parse      : ${stream.headerParse ?? '?'} ms`);
-          lines.push(`│   ${tag} → preview ready   : ${stream.previewReady ?? '?'} ms (after decompress)`);
-          lines.push(`│   ${tag} native decompress : ${stream.nativeDecompress ?? '?'} ms (pure libdeflate inflate)`);
-          lines.push(`│   ${tag} total decompress  : ${stream.totalDecompress ?? '?'} ms (fs read + native)`);
-          lines.push(`│   ${tag} stats (min/max)   : ${stream.statsCompute ?? '?'} ms`);
-        } else {
-          // [gunzip] path (JS gunzipSync, nativeBackend='system-zlib')
-          lines.push(`│   ${tag} header parse      : ${stream.headerParse ?? '?'} ms`);
-          lines.push(
-            `│   ${tag} decompress        : ${stream.nativeDecompress ?? stream.totalDecompress ?? '?'} ms (pure gunzipSync)`,
-          );
-          lines.push(`│   ${tag} total decompress  : ${stream.totalDecompress ?? '?'} ms (fs read + gunzip)`);
-          lines.push(`│   ${tag} stats (min/max)   : ${stream.statsCompute ?? '?'} ms`);
-        }
-        const decompressedMB = ((stream.decompressedBytes || 0) / (1024 * 1024)).toFixed(1);
-        lines.push(`│   ${tag} decompressed size : ${decompressedMB} MB`);
-        if ((stream.totalDecompress ?? 0) > 0 && (stream.decompressedBytes ?? 0) > 0) {
-          const totalDecompress = stream.totalDecompress!;
-          const decompressedBytes = stream.decompressedBytes!;
-          const throughput = (decompressedBytes / (1024 * 1024) / (totalDecompress / 1000)).toFixed(0);
-          lines.push(`│   ${tag} decompress throughput: ${throughput} MB/s`);
-        }
+    const { ext, relay } = msg;
+    const format = msg.format && /^\.[a-z0-9]{1,8}$/.test(msg.format) ? msg.format : msg.isGzip ? '.nii.gz' : '.nii';
+    const size = (msg.voxelBytes / (1024 * 1024)).toFixed(1);
+    const lines = [
+      `NiftiSpy Load Performance Report${ext?.isRemoteSSH ? ' [Remote-SSH]' : ''}`,
+      `${format} · ${size} MiB of voxels`,
+    ];
+    const duration = (label: string, ms?: number) => {
+      if (typeof ms === 'number' && Number.isFinite(ms) && ms >= 0) lines.push(`  ${label}: ${ms.toFixed(1)} ms`);
+    };
+    if (relay) {
+      lines.push('Webview · full volume relay');
+      duration('Config to first axial preview', relay.previewMs);
+      duration('Request to first chunk', relay.waitMs);
+      duration('First chunk to decoded volume (transfer and decode overlap)', relay.transferDecodeMs);
+      duration('Decoded volume to render submission', msg.viewSetupMs);
+      duration('Request to render submission', relay.requestMs);
+      duration('Config to render submission (automatic)', relay.autoMs);
+    } else {
+      const stream = ext?.stream;
+      lines.push('Extension host · stages can overlap');
+      duration('Load before normalization', ext?.totalLoad);
+      if (msg.isGzip && stream) {
+        const backend = stream.nativeBackend;
+        if (['system-zlib', 'libdeflate', 'rusty-rapidgzip'].includes(backend ?? ''))
+          lines.push(`  Decoder: ${backend}`);
+        duration('Read and decompress', stream.totalDecompress);
+        duration('Header parse', stream.headerParse);
+        duration('Display range', stream.statsCompute);
       }
-      lines.push(`│   total load (decompress)    : ${ext.totalLoad ?? '?'} ms`);
-      lines.push(
-        `│   downcast/stats             : ${ext.downcastOrStats ?? '?'} ms${msg.isGzip ? '' : ' (Float64→Float32 or sampled stats)'}`,
-      );
-      lines.push(`│   volumeCache.set            : ${ext.cacheSet ?? '?'} ms`);
-      const postMsgSync = ext.postMessageSync ?? stream.postMessageSync ?? 0;
-      lines.push(`│   postMessage sync (serial)  : ${postMsgSync} ms (structured-clone of ${voxelMB} MB)`);
-      if (postMsgSync > 0) {
-        const serialRate = (msg.voxelBytes / (1024 * 1024) / (postMsgSync / 1000)).toFixed(0);
-        lines.push(`│   serialize throughput       : ${serialRate} MB/s`);
-      }
-      lines.push('├─────────────────────────────────────────────────────────────┤');
-      lines.push('│ WEBVIEW (render thread, same-origin clock)');
-      lines.push(`│   receive → render done      : ${msg.viewSetupMs ?? '?'} ms`);
-      lines.push('│   (includes IPC dispatch + deserialization + SAB setup + render)');
-      lines.push('├─────────────────────────────────────────────────────────────┤');
-      const extTotal = (ext.totalLoad || 0) + (ext.downcastOrStats || 0) + (ext.cacheSet || 0) + (postMsgSync || 0);
-      const grandTotal = extTotal + (msg.viewSetupMs || 0);
-      lines.push(`│ ESTIMATED TOTAL (ext + sync + webview): ${grandTotal.toFixed(1)} ms`);
-      lines.push(`│   Note: webview viewSetupMs includes IPC transfer time`);
-      lines.push(`│   (cannot be separated from render time due to clock-origin mismatch)`);
-      const pct = (v: number) => (grandTotal > 0 ? ((v / grandTotal) * 100).toFixed(0) + '%' : '?');
-      lines.push(`│   decompress   : ${pct(ext.totalLoad || 0)}${(ext.totalLoad || 0) > 1500 ? '  ← BOTTLENECK' : ''}`);
-      lines.push(`│   postMsg sync : ${pct(postMsgSync || 0)}`);
-      lines.push(`│   webview      : ${pct(msg.viewSetupMs || 0)}`);
-      lines.push(
-        `│   other        : ${pct(grandTotal - (ext.totalLoad || 0) - (postMsgSync || 0) - (msg.viewSetupMs || 0))}`,
-      );
-      lines.push('└─────────────────────────────────────────────────────────────┘');
-      for (const line of lines) {
-        this.logPerf(line);
-      }
-    } catch (err) {
-      this.logPerf('Perf report error: ' + String(err));
+      duration('Normalization and remaining statistics', ext?.downcastOrStats);
+      duration('Cache update', ext?.cacheSet);
+      duration('Webview receipt to render submission (excludes IPC)', msg.viewSetupMs);
     }
+    lines.push('Display compositing is not measured.');
+    this.logPerf(lines.join('\n'));
   }
 
   /** Deliver a message to the currently focused NiftiSpy webview, if any. */
@@ -683,7 +620,7 @@ export class NiiEditorProvider implements vscode.CustomReadonlyEditorProvider {
       if (signal.aborted) return;
       try {
         if (format) {
-          await this.loadParsedVolume(target, webviewId, loadId, uri, signal, format, fileSize, validationToken);
+          await this.loadParsedVolume(target, webviewId, loadId, uri, signal, format, validationToken);
         } else if (isAnalyzeHeaderPath(uri.fsPath || uri.path) && !pair.separateImg) {
           throw new Error('Matching .img file not found next to the .hdr file.');
         } else if (isRemote) {
@@ -718,6 +655,18 @@ export class NiiEditorProvider implements vscode.CustomReadonlyEditorProvider {
       } else if (msg.type === 'wasmReady') {
         this.wasmReadyPanels.add(webviewId);
         this.updateNativeStatus();
+      } else if (msg.type === 'navigationRequest') {
+        const loadId = String(msg.loadId || '');
+        const fb = this.remoteHttpFallbacks.get(loadId);
+        if (!fb || fb.signal !== images.get(loadId)?.signal || fb.signal.aborted) return;
+        await this.loader.sendNavigationVolume(webviewId, loadId, String(msg.entryId || ''), msg.time);
+      } else if (msg.type === 'cancelHostTransfer') {
+        const loadId = String(msg.loadId || '');
+        const pending = this.pendingFallbacks.get(loadId);
+        if (images.has(loadId) && pending && pending.id !== undefined && pending.id === msg.transferId) {
+          pending.controller.abort();
+          this.pendingFallbacks.delete(loadId);
+        }
       } else if (msg.type === 'remoteHttpFallback') {
         const loadId = String(msg.loadId || '');
         const fb = this.remoteHttpFallbacks.get(loadId);
@@ -729,35 +678,88 @@ export class NiiEditorProvider implements vscode.CustomReadonlyEditorProvider {
           });
           return;
         }
-        if (this.pendingFallbacks.has(loadId)) return;
-        this.pendingFallbacks.add(loadId);
+        const id = Number.isSafeInteger(msg.transferId) && msg.transferId > 0 ? Number(msg.transferId) : undefined;
+        const previous = this.pendingFallbacks.get(loadId);
+        if (previous && (id === undefined || previous.id === id)) return;
+        previous?.controller.abort();
+        const transfer = { id, controller: new AbortController() };
+        this.pendingFallbacks.set(loadId, transfer);
+        const signal = AbortSignal.any([fb.signal, transfer.controller.signal]);
+        // A retry can start before the previous IPC queue is empty. Bind
+        // every reply, including errors, to this attempt as well as the file.
+        const target = Object.create(fb.webview, {
+          postMessage: {
+            value: (message: Record<string, unknown>) =>
+              signal.aborted
+                ? Promise.resolve(false)
+                : fb.webview.postMessage(id === undefined ? message : { ...message, transferId: id }),
+          },
+        }) as vscode.Webview;
         try {
           if (fb.entryId) {
             // Use the exact parsed snapshot that provided the preview, even
             // for a detached payload or an in-memory virtual file system.
-            const entry = this.proxy?.getEntry(fb.entryId);
-            if (!entry || entry.webviewId !== webviewId) throw new Error('Reopen the image to resume.');
-            await this.proxy!.validateEntrySource(entry);
-            const { rawData, header } = await this.proxy!.loadFileData(entry, fb.signal);
+            const proxy = this.proxy;
+            const entry = proxy?.getEntry(fb.entryId);
+            if (!proxy || !entry || entry.webviewId !== webviewId || entry.loadId !== loadId || entry.stale)
+              throw new Error('Reopen the image to resume.');
+            if (entry.hostHeader) {
+              const image = images.get(loadId)!;
+              const header = entry.hostHeader;
+              if (fb.fileSize > SLICE_MODE_MIN_BYTES) {
+                await this.loader.remoteSshChunkedLoad(
+                  target,
+                  fb.fsPath,
+                  fb.fileSize,
+                  fb.validationToken,
+                  signal,
+                  false,
+                  loadId,
+                  {
+                    header,
+                    fileName: image.fileName,
+                    validate: (stat) => proxy.validateEntrySource(entry, stat),
+                  },
+                );
+                return;
+              }
+              await proxy.validateEntrySource(entry);
+              if (signal.aborted) return;
+              // Only the chosen member belongs to the image. A tiny array
+              // can live inside a much larger archive.
+              const key = image.uri.toString();
+              const version = fb.validationToken === loadId || !localFilePath(image.uri) ? '' : fb.validationToken;
+              const cached = this.volumeCache.get(key, version);
+              if (cached) {
+                this.volumeCache.setActive(key, webviewId);
+                this.postCachedVolume(target, cached);
+                return;
+              }
+              const raw = await readRange(fb.fsPath, header.voxOffset, header.voxOffset + fb.fileSize);
+              await proxy.validateEntrySource(entry);
+              if (!signal.aborted)
+                this.publishParsedVolume(target, key, { ...header, voxOffset: 0 }, raw, signal, version);
+              return;
+            }
+            await proxy.validateEntrySource(entry);
+            const { rawData, header } = await proxy.loadFileData(entry, signal);
             if (!header) throw new Error('Cannot decode the remote volume.');
-            if (!fb.signal.aborted)
-              this.publishParsedVolume(fb.webview, entry.uri.toString(), { ...header }, rawData, fb.signal);
+            if (!signal.aborted) this.publishParsedVolume(target, entry.uri.toString(), { ...header }, rawData, signal);
           } else {
             await this.loader.remoteSshChunkedLoad(
-              fb.webview,
+              target,
               fb.fsPath,
               fb.fileSize,
               fb.validationToken,
-              fb.signal,
+              signal,
               fb.isGzip,
               loadId,
             );
           }
         } catch (err) {
-          if (!fb.signal.aborted)
-            await fb.webview.postMessage({ type: 'loadError', loadId, message: errorMessage(err) });
+          if (!signal.aborted) await target.postMessage({ type: 'loadError', loadId, message: errorMessage(err) });
         } finally {
-          this.pendingFallbacks.delete(loadId);
+          if (this.pendingFallbacks.get(loadId) === transfer) this.pendingFallbacks.delete(loadId);
         }
       } else if (msg.type === 'webviewLog') {
         // Webview/worker stage trace. Only reachable from the perf channel, so
@@ -884,6 +886,29 @@ export class NiiEditorProvider implements vscode.CustomReadonlyEditorProvider {
     );
   }
 
+  private postCachedVolume(
+    webview: vscode.Webview,
+    cached: Omit<CachedVolume, 'timestamp' | 'byteSize' | 'activeWebviewId'>,
+  ): void {
+    webview.postMessage({
+      type: 'cachedVolume',
+      header: cached.header,
+      globalMin: cached.min,
+      globalMax: cached.max,
+      slope: cached.slope,
+      inter: cached.inter,
+      sliceIdx: {
+        axial: Math.floor(cached.header.nz / 2),
+        coronal: Math.floor(cached.header.ny / 2),
+        sagittal: Math.floor(cached.header.nx / 2),
+      },
+      voxelData: cached.voxelData.buffer,
+      voxOffset: cached.voxelData.byteOffset,
+      voxelLength: cached.voxelData.byteLength,
+      datatype: cached.header.datatype,
+    });
+  }
+
   private async loadParsedVolume(
     webview: vscode.Webview,
     webviewId: string,
@@ -891,42 +916,15 @@ export class NiiEditorProvider implements vscode.CustomReadonlyEditorProvider {
     uri: vscode.Uri,
     signal: AbortSignal,
     format: VolumeFormat,
-    fileSize: number,
     validationToken: string,
   ): Promise<void> {
     const uriKey = uri.toString();
     const isRemote = !localFilePath(uri) || isWanRemote();
 
-    if (fileSize <= 0) {
-      try {
-        fileSize = isRemote
-          ? Number((await vscode.workspace.fs.stat(uri)).size)
-          : (await fs.promises.stat(uri.fsPath)).size;
-      } catch {
-        // size is only used to pick a transport strategy
-      }
-    }
-
-    const cached = this.volumeCache.get(uriKey, validationToken);
-    if (cached && !isRemote) {
+    const cached = !isRemote && this.volumeCache.get(uriKey, validationToken);
+    if (cached) {
       this.volumeCache.setActive(uriKey, webviewId);
-      webview.postMessage({
-        type: 'cachedVolume',
-        header: cached.header,
-        globalMin: cached.min,
-        globalMax: cached.max,
-        slope: cached.slope,
-        inter: cached.inter,
-        sliceIdx: {
-          axial: Math.floor(cached.header.nz / 2),
-          coronal: Math.floor(cached.header.ny / 2),
-          sagittal: Math.floor(cached.header.nx / 2),
-        },
-        voxelData: cached.voxelData.buffer,
-        voxOffset: cached.voxelData.byteOffset,
-        voxelLength: cached.voxelData.byteLength,
-        datatype: cached.header.datatype,
-      });
+      this.postCachedVolume(webview, cached);
       return;
     }
 
@@ -939,7 +937,6 @@ export class NiiEditorProvider implements vscode.CustomReadonlyEditorProvider {
         loadId,
         uri,
         format,
-        fileSize,
         validationToken,
         signal,
       );
@@ -968,10 +965,9 @@ export class NiiEditorProvider implements vscode.CustomReadonlyEditorProvider {
   }
 
   /**
-   * Remote path: keep voxel bytes on the remote disk and let the webview read
-   * slices (WAN) or fetch the file once (fast link). Container formats
-   * (npz/mgz/gzip nrrd) are materialized once so a slice request never
-   * re-inflates the whole stream.
+   * Serve all host-parsed data from the registered, seekable voxel range.
+   * The same host connection carries exact planes, navigation and optional
+   * full loads, without waiting for a forwarded port or sending a container.
    */
   private async startParsedRemoteLoad(
     webview: vscode.Webview,
@@ -979,7 +975,6 @@ export class NiiEditorProvider implements vscode.CustomReadonlyEditorProvider {
     loadId: string,
     uri: vscode.Uri,
     format: VolumeFormat,
-    fileSize: number,
     validationToken: string,
     signal: AbortSignal,
   ): Promise<boolean> {
@@ -1004,20 +999,10 @@ export class NiiEditorProvider implements vscode.CustomReadonlyEditorProvider {
       const dataUri = vscode.Uri.file(parsed.dataPath);
       const proxyUrl = proxy.registerFile(dataUri, undefined, parsed.header, webviewId, loadId);
       entryId = proxyUrl.split('/').pop()!;
-      const external = await forwardProxyUrl(proxyUrl, entryId, signal);
-      if (signal.aborted) return true;
       if (parsed.detached || !validationToken) validationToken = loadId;
-
-      let dataSize = fileSize;
-      try {
-        dataSize = (await fs.promises.stat(parsed.dataPath)).size;
-      } catch {
-        // keep the header-file size
-      }
-
+      const dataSize = volumeLayout(parsed.header, (await fs.promises.stat(parsed.dataPath)).size).bytes;
       if (signal.aborted) return true;
       const fileName = path.basename(uri.fsPath || uri.path);
-      const sliceMode = manual || external.hostOnly || shouldUseSliceMode(dataSize);
       this.remoteHttpFallbacks.set(loadId, {
         webview,
         signal,
@@ -1028,66 +1013,29 @@ export class NiiEditorProvider implements vscode.CustomReadonlyEditorProvider {
         isGzip: false,
       });
 
-      if (sliceMode) {
-        let preview: Awaited<ReturnType<LocalFileProxy['extractPreviewForWebview']>> = null;
-        try {
-          preview = await this.proxy.extractPreviewForWebview(entryId, signal);
-        } catch {
-          this.logPerf('[remote-ssh-slice] parsed preview failed, dispatching header only');
-        }
-        if (signal.aborted) return true;
-        const header = preview?.header || parsed.header;
-        const firstFrame = preview
-          ? await encodePreviewFrame(
-              preview.header,
-              preview.slices,
-              preview.globalMin,
-              preview.globalMax,
-              preview.sliceIdx,
-            ).catch(() => null)
-          : null;
-        if (signal.aborted) return true;
-        await webview.postMessage({
-          type: 'remoteSliceMode',
-          sourceIdentity: remoteIdentity(uri),
-          ...external,
-          fileName,
-          webviewId,
-          loadId,
-          fileSize: dataSize,
-          validationToken,
-          isGzip: false,
-          hostParsed: true,
-          deferFullVolume: true,
-          hostSlices: true,
-          entryId,
-          header,
-          globalMin: preview?.globalMin ?? 0,
-          globalMax: preview?.globalMax ?? 1,
-          slope: header.scl_slope || 1,
-          inter: header.scl_inter || 0,
-          sliceIdx: preview?.sliceIdx ?? {
-            axial: 0,
-            coronal: Math.floor(header.ny / 2),
-            sagittal: Math.floor(header.nx / 2),
-          },
-          ...(firstFrame
-            ? { previewFrame: firstFrame.frame, previewFrameGzip: firstFrame.gzip }
-            : {
-                axialSlice: preview?.slices.axial,
-                coronalSlice: preview?.slices.coronal,
-                sagittalSlice: preview?.slices.sagittal,
-              }),
-          partialPreview: true,
-          perfExtTiming: { isRemoteSSH: true, path: 'remote-parsed-slice' },
-        });
-        return true;
+      let preview: Awaited<ReturnType<LocalFileProxy['extractPreviewForWebview']>> = null;
+      try {
+        preview = await proxy.extractPreviewForWebview(entryId, signal, true);
+      } catch {
+        this.logPerf('[remote-ssh-slice] parsed preview failed, dispatching header only');
       }
-
+      if (signal.aborted) return true;
+      const header = preview?.header || parsed.header;
+      const firstFrame = preview
+        ? await encodePreviewFrame(
+            preview.header,
+            preview.slices,
+            preview.globalMin,
+            preview.globalMax,
+            preview.sliceIdx,
+          ).catch(() => null)
+        : null;
+      if (signal.aborted) return true;
       await webview.postMessage({
-        type: 'remoteSshHttp',
+        type: 'remoteSliceMode',
         sourceIdentity: remoteIdentity(uri),
-        ...external,
+        url: 'niftispy://host/file/' + entryId,
+        hostOnly: true,
         fileName,
         webviewId,
         loadId,
@@ -1095,8 +1043,29 @@ export class NiiEditorProvider implements vscode.CustomReadonlyEditorProvider {
         validationToken,
         isGzip: false,
         hostParsed: true,
-        header: parsed.header,
-        perfExtTiming: { isRemoteSSH: isWanRemote(), path: 'remote-parsed-http' },
+        axialFirst: preview?.axialFirst,
+        deferFullVolume: true,
+        hostSlices: true,
+        entryId,
+        header,
+        globalMin: preview?.globalMin ?? 0,
+        globalMax: preview?.globalMax ?? 1,
+        slope: header.scl_slope || 1,
+        inter: header.scl_inter || 0,
+        sliceIdx: preview?.sliceIdx ?? {
+          axial: 0,
+          coronal: Math.floor(header.ny / 2),
+          sagittal: Math.floor(header.nx / 2),
+        },
+        ...(firstFrame
+          ? { previewFrame: firstFrame.frame, previewFrameGzip: firstFrame.gzip }
+          : {
+              axialSlice: preview?.slices.axial,
+              coronalSlice: preview?.slices.coronal,
+              sagittalSlice: preview?.slices.sagittal,
+            }),
+        partialPreview: true,
+        perfExtTiming: { isRemoteSSH: true, path: 'remote-parsed-slice' },
       });
       return true;
     } catch (err) {
@@ -1170,52 +1139,19 @@ export class NiiEditorProvider implements vscode.CustomReadonlyEditorProvider {
     // A pooled parser buffer can contain unrelated file data outside this
     // view. postMessage clones the whole ArrayBuffer, including unused bytes.
     const payload =
-      rawData.byteOffset || rawData.byteLength !== rawData.buffer.byteLength
+      prepared.payload.byteOffset || prepared.payload.byteLength !== prepared.payload.buffer.byteLength
         ? new Uint8Array(prepared.payload)
         : prepared.payload;
-    const outBytes = prepared.voxelBytes;
-    let min: number;
-    let max: number;
-    if (prepared.min !== undefined && prepared.max !== undefined) {
-      min = prepared.min;
-      max = prepared.max;
-    } else {
-      const stats = computeVoxelStats(payload, header);
-      min = stats.min;
-      max = stats.max;
-    }
-    const voxelOnly = payload;
-
+    const { min, max } =
+      prepared.min !== undefined && prepared.max !== undefined
+        ? { min: prepared.min, max: prepared.max }
+        : computeVoxelStats(payload, header);
+    const volume = { sourceVersion, header, voxelData: payload, min, max, slope, inter };
     if (sourceVersion) {
-      this.volumeCache.set(uriKey, {
-        sourceVersion,
-        header,
-        voxelData: voxelOnly,
-        min,
-        max,
-        slope,
-        inter,
-      });
+      this.volumeCache.set(uriKey, volume);
       this.updateCacheStatusBar();
     }
-
-    webview.postMessage({
-      type: 'cachedVolume',
-      header,
-      voxelData: voxelOnly.buffer,
-      voxOffset: voxelOnly.byteOffset,
-      voxelLength: outBytes,
-      datatype: header.datatype,
-      globalMin: min,
-      globalMax: max,
-      slope,
-      inter,
-      sliceIdx: {
-        axial: Math.floor(header.nz / 2),
-        coronal: Math.floor(header.ny / 2),
-        sagittal: Math.floor(header.nx / 2),
-      },
-    });
+    this.postCachedVolume(webview, volume);
   }
 
   private isWebviewActive(webviewId: string): boolean {

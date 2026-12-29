@@ -7,6 +7,7 @@ const Module = require('node:module');
 const { gzipSync } = require('node:zlib');
 const esbuild = require('esbuild');
 const { sourceRuntime } = require('./helpers/source-runtime');
+const { dir: cacheDir } = require('./helpers/test-scratch')();
 
 let proxyClass;
 async function loadProxy() {
@@ -18,7 +19,9 @@ async function loadProxy() {
         build.onResolve({ filter: /^vscode$/ }, () => ({ path: 'vscode', namespace: 'test' }));
         build.onLoad({ filter: /.*/, namespace: 'test' }, () => ({ contents: `
           export const env = {};
-          export const workspace = { getConfiguration: () => ({ get: (_key, fallback) => fallback }) };
+          export const workspace = { getConfiguration: () => ({
+            get: (key, fallback) => key === 'remoteCacheDirectory' ? ${JSON.stringify(cacheDir)} : fallback,
+          }) };
         ` }));
       } }],
     });

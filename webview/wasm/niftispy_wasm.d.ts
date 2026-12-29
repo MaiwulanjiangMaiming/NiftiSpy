@@ -1,6 +1,16 @@
 /* tslint:disable */
 /* eslint-disable */
 
+export class PixelPainter {
+    free(): void;
+    [Symbol.dispose](): void;
+    input_ptr(): number;
+    constructor(capacity: number);
+    output_ptr(): number;
+    paint(len: number, lo: number, width: number, min: number, span: number, gray: boolean): void;
+    palette_ptr(): number;
+}
+
 export function wasm_apply_window_level(data: Float32Array, window_low: number, window_width: number, global_min: number, global_max: number): Uint8Array;
 
 export function wasm_has_simd(): boolean;
@@ -9,6 +19,12 @@ export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembl
 
 export interface InitOutput {
     readonly memory: WebAssembly.Memory;
+    readonly __wbg_pixelpainter_free: (a: number, b: number) => void;
+    readonly pixelpainter_input_ptr: (a: number) => number;
+    readonly pixelpainter_new: (a: number) => number;
+    readonly pixelpainter_output_ptr: (a: number) => number;
+    readonly pixelpainter_paint: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => void;
+    readonly pixelpainter_palette_ptr: (a: number) => number;
     readonly wasm_apply_window_level: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => void;
     readonly wasm_has_simd: () => number;
     readonly __wbindgen_add_to_stack_pointer: (a: number) => number;

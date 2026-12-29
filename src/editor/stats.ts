@@ -1,30 +1,17 @@
-import { getNativeBindings } from '../nativeBridge';
 import type { NiiHeader } from '../nifti/headerParser';
-import { sampleRange, volumeLayout, volumeView } from '../nifti/voxelData';
+import { decodeVoxel } from '../nifti/sliceExtractor';
+import { sampleRange, sampleValueRange, volumeLayout } from '../nifti/voxelData';
 
-export function computeVoxelStats(
-  rawData: Uint8Array,
-  header: NiiHeader,
-  fsPath?: string,
-): { min: number; max: number } {
-  volumeLayout(header, rawData.byteLength);
-  // The native mmap sampler addresses one spatial volume and requires a raw file.
-  if (
-    fsPath &&
-    !/\.gz$/i.test(fsPath) &&
-    header.nt === 1 &&
-    header.littleEndian &&
-    header.voxOffset % header.bytesPerVoxel === 0 &&
-    header.scl_slope === 1 &&
-    header.scl_inter === 0
-  ) {
-    try {
-      const stats = getNativeBindings()?.mmapGetVolumeStats?.(fsPath, header);
-      if (stats && Number.isFinite(stats.min) && Number.isFinite(stats.max) && stats.max > stats.min)
-        return { min: stats.min, max: stats.max };
-    } catch {
-      /* use the same reader as the webview */
-    }
+/** The source is already resident. Never reopen it to compute a histogram
+ * when the viewer only needs a sampled display range. Borrowed big-endian
+ * and unaligned inputs need only a DataView over the original bytes. */
+export function computeVoxelStats(rawData: Uint8Array, header: NiiHeader): { min: number; max: number } {
+  const { ctor, count } = volumeLayout(header, rawData.byteLength);
+  const { voxOffset, bytesPerVoxel } = header;
+  const start = rawData.byteOffset + voxOffset;
+  if ((header.littleEndian !== false || bytesPerVoxel === 1) && start % bytesPerVoxel === 0) {
+    return sampleRange(new ctor(rawData.buffer as ArrayBuffer, start, count), header);
   }
-  return sampleRange(volumeView(rawData, header), header);
+  const view = new DataView(rawData.buffer, rawData.byteOffset, rawData.byteLength);
+  return sampleValueRange(count, header, (i) => decodeVoxel(rawData, voxOffset + i * bytesPerVoxel, header, view));
 }

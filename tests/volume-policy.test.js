@@ -2,6 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const esbuild = require('esbuild');
+const scratch = require('./helpers/test-scratch')();
 
 let shouldAutoloadFullVolume;
 let SLICE_MODE_MIN_BYTES;
@@ -11,7 +12,7 @@ let ready;
 async function load() {
   if (ready) return ready;
   ready = (async () => {
-    const outfile = path.join(__dirname, '..', 'dist', 'volumePolicy.node.cjs');
+    const outfile = path.join(scratch.dir, 'volumePolicy.node.cjs');
     await esbuild.build({
       entryPoints: [path.join(__dirname, '..', 'src/volumePolicy.ts')],
       bundle: true,

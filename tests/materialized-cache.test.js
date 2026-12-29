@@ -1,12 +1,11 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const zlib = require('node:zlib');
 const esbuild = require('esbuild');
 
-const root = fs.mkdtempSync(path.join(os.tmpdir(), 'niftispy-cache-test-'));
+const { dir: root, isolatedCache } = require('./helpers/test-scratch')();
 const shared = path.join(root, 'niftispy-materialized-cache');
 let formats;
 
@@ -20,22 +19,10 @@ test.before(async () => {
     bundle: true,
     platform: 'node',
     outfile,
-    plugins: [
-      {
-        name: 'isolated-materialization',
-        setup(build) {
-          build.onResolve({ filter: /^os$/ }, () => ({ path: 'os', namespace: 'test' }));
-          build.onLoad({ filter: /.*/, namespace: 'test' }, () => ({
-            contents: 'export const tmpdir = () => ' + JSON.stringify(root),
-          }));
-        },
-      },
-    ],
+    plugins: [isolatedCache],
   });
   formats = require(outfile);
 });
-
-test.after(() => fs.rmSync(root, { recursive: true, force: true }));
 
 test('zero budget makes each open private and editor cleanup removes only its own copy', async () => {
   const file = path.join(root, 'pixels.nrrd');
@@ -109,3 +96,40 @@ test(
     await formats.removeTempVolumes([fallback]);
   },
 );
+
+test('concurrent materializations share a successful decode and retry after a failure', async () => {
+  const source = path.join(root, 'joined.npy');
+  fs.writeFileSync(source, 'a');
+  let calls = 0;
+  const open = () =>
+    formats.materializeVolume([source], 'joined', 4, async () => {
+      calls++;
+      await new Promise((resolve) => setImmediate(resolve));
+      if (calls === 1) throw new Error('decode failed');
+      return Buffer.from([1, 2, 3, 4]);
+    });
+  await assert.rejects(open(), /decode failed/);
+  const files = await Promise.all([open(), open(), open()]);
+  assert.equal(new Set(files).size, 1);
+  assert.equal(calls, 2);
+  await open();
+  assert.equal(calls, 2);
+  fs.truncateSync(files[0], 1);
+  await open();
+  assert.equal(calls, 3);
+  assert.deepEqual(fs.readFileSync(files[0]), Buffer.from([1, 2, 3, 4]));
+});
+
+test('materialization never publishes data for a file modified during decoding', async () => {
+  const source = path.join(root, 'changing.npy');
+  fs.writeFileSync(source, 'first');
+  await assert.rejects(
+    formats.materializeVolume([source], 'test', 1, async () => {
+      fs.writeFileSync(source, 'second version');
+      return Buffer.from([5]);
+    }),
+    /changed during decoding/,
+  );
+  const file = await formats.materializeVolume([source], 'test', 1, async () => Buffer.from([7]));
+  assert.equal(fs.readFileSync(file)[0], 7);
+});

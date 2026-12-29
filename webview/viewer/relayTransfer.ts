@@ -1,3 +1,4 @@
+import type { NiiHeader } from '../nii-parser';
 /** A transfer owns its decoder and out-of-order queue. Routing is by load, never by active tab. */
 export interface RelayChunk {
   loadId: string;
@@ -6,6 +7,7 @@ export interface RelayChunk {
   fileSize: number;
   validationToken: string;
   isGzip: boolean;
+  preParsedHeader?: NiiHeader;
   chunk: ArrayBuffer;
 }
 export class RelayTransfer {
@@ -17,12 +19,13 @@ export class RelayTransfer {
   private deadline: ReturnType<typeof setTimeout> | undefined;
   readonly info: Omit<RelayChunk, 'chunk' | 'index'>;
   constructor(
-    { loadId, total, fileSize, validationToken, isGzip }: RelayChunk,
+    { loadId, total, fileSize, validationToken, isGzip, preParsedHeader }: RelayChunk,
     private timeoutMs = 60000,
   ) {
     if (!loadId || !Number.isSafeInteger(total) || total < 1 || !Number.isSafeInteger(fileSize) || fileSize < total)
       throw new Error('Invalid transfer dimensions');
-    this.info = { loadId, total, fileSize, validationToken, isGzip };
+    if (preParsedHeader && isGzip) throw new Error('Parsed relays require raw voxels');
+    this.info = { loadId, total, fileSize, validationToken, isGzip, preParsedHeader };
     const input = new ReadableStream<Uint8Array>({
       start: (c) => {
         this.controller = c;
@@ -45,7 +48,25 @@ export class RelayTransfer {
       expected.total !== total ||
       expected.fileSize !== fileSize ||
       expected.validationToken !== validationToken ||
-      expected.isGzip !== isGzip
+      expected.isGzip !== isGzip ||
+      !!expected.preParsedHeader !== !!message.preParsedHeader ||
+      (expected.preParsedHeader &&
+        message.preParsedHeader &&
+        (
+          [
+            'nx',
+            'ny',
+            'nz',
+            'nt',
+            'nu',
+            'datatype',
+            'bytesPerVoxel',
+            'littleEndian',
+            'voxOffset',
+            'scl_slope',
+            'scl_inter',
+          ] as const
+        ).some((key) => !Object.is(expected.preParsedHeader![key], message.preParsedHeader![key])))
     )
       throw new Error('File changed during transfer');
     if (!Number.isSafeInteger(index) || index < 0 || index >= total || !chunk.byteLength)

@@ -142,6 +142,7 @@ test('a background volume fills only its own image and closed images stay closed
     volumeLayout,
     volumeView,
     finishHostLoad: (id) => done.push(id),
+    evictInactiveImageData() {},
     updateImagePicker() {},
   });
   const msg = {
@@ -163,9 +164,11 @@ test('a stale wheel response cannot repaint or schedule a second full-quality fe
   const pending = [],
     drawn = [],
     timers = new Set();
-  const rt = sourceRuntime('webview/viewer.ts', ['refreshSlices', 'requestSliceFrame', 'setCurrentSlice'], {
+  const rt = sourceRuntime('webview/viewer.ts', ['refreshSlices', 'requestSliceFrame', 'setCurrentSlice', 'scheduleExactSlice'], {
+    requestAnimationFrame() {},
     header: h,
     currentLoadId: 'A',
+    images: [{}], activeImageIdx: 0,
     timeIdx: 0,
     volumeData: null,
     volumeHasTimepoint: () => false,
@@ -184,12 +187,13 @@ test('a stale wheel response cannot repaint or schedule a second full-quality fe
     updateSliceInfo() {},
     crosshairVisible: false,
     getAxisGeometry: () => ({ maxIndex: 5 }),
-    hostSliceMode: true,
+    hostSliceMode: false,
+    fileUrl: 'http://test', directUrl: '', slicePrefetchCount:()=>0,
     isGzip: false,
     hostSliceSlow: {},
     scheduleHostSlicePrefetch() {},
     currentSlices: {},
-    requestSliceFromHost: (axis, factor, index, signal) =>
+    getSlicePool: async () => ({dispatch: ({factor,index,signal}) =>
       new Promise((resolve) =>
         pending.push({
           index,
@@ -197,7 +201,7 @@ test('a stale wheel response cannot repaint or schedule a second full-quality fe
           factor,
           done: () => resolve({ index, factor, width: 1, height: 1, data: Float32Array.of(index), fromCache: true }),
         }),
-      ),
+      )}),
     sliceDiag() {},
     sliceFailureCounts: {},
     isAbortError: () => false,
@@ -209,8 +213,10 @@ test('a stale wheel response cannot repaint or schedule a second full-quality fe
     publishPerfMonitor() {},
   });
   const first = rt.refreshSlices(['axial'], true);
+  await new Promise((done) => setImmediate(done));
   rt.sliceIdx.axial = 2;
   const latest = rt.refreshSlices(['axial'], true);
+  await new Promise((done) => setImmediate(done));
   assert.ok(pending[0].signal.aborted);
   pending[1].done();
   await latest;
@@ -219,6 +225,7 @@ test('a stale wheel response cannot repaint or schedule a second full-quality fe
   assert.deepEqual(drawn, [2]);
   assert.equal(timers.size, 1);
   [...timers][0]();
+  await new Promise((done) => setImmediate(done));
   assert.deepEqual(
     pending.map((p) => [p.index, p.factor]),
     [
@@ -239,4 +246,53 @@ test('measurement labels distinguish physical units and unknown or voxel-only gr
   assert.equal(spatialLabel({ xyzt_units: 2 }, 'array.npy'), 'vox');
   assert.equal(spatialLabel({ xyzt_units: 0 }, 'map.MRCS'), 'Å');
   for (const code of [1, 2, 3, 10, 11]) assert.equal(spatialLabel({ xyzt_units: code }, 'scan.nii'), 'mm');
+});
+
+test('exclusive decode swaps in place only for an exact voxel allocation', () => {
+  const raw = Uint8Array.of(0, 1, 0, 2, 255, 254, 1, 0),
+    copy = raw.slice();
+  const borrowed = volumeView(raw, h);
+  assert.deepEqual([...borrowed], [1, 2, -2, 256]);
+  assert.deepEqual(raw, copy);
+  const sub = new Uint8Array(10);
+  sub.set(raw, 1);
+  const unaligned = volumeView(sub.subarray(1, 9), h, 0, 'owned');
+  assert.deepEqual(unaligned, borrowed);
+  assert.notEqual(unaligned.buffer, sub.buffer);
+  assert.deepEqual(sub.subarray(1, 9), copy);
+  const owned = volumeView(raw, h, 0, 'owned');
+  assert.equal(owned.buffer, raw.buffer);
+  assert.deepEqual(owned, borrowed);
+});
+
+test('an owned hint cannot mutate a shared byte-swapped allocation', () => {
+  const b = new Uint8Array(new SharedArrayBuffer(8));
+  b.set([0, 1, 0, 2, 255, 254, 1, 0]);
+  const preserved = b.slice();
+  const output = volumeView(b, h, 0, 'owned');
+  assert.deepEqual([...output], [1, 2, -2, 256]);
+  assert.deepEqual(b, preserved);
+  assert.notEqual(output.buffer, b.buffer);
+});
+
+test('relay timing uses one clock and excludes user idle time and overlapping decode', () => {
+  const { relayDurations } = sourceRuntime('webview/viewer.ts', ['relayDurations']);
+  const img = { configuredAt: 0, previewAt: 68 };
+  const clock = { requestedAt: 300, firstChunkAt: 440, automatic: true };
+  const auto = relayDurations(clock, img, 2800, 2854);
+  assert.deepEqual({ ...auto }, { previewMs: 68, waitMs: 140, transferDecodeMs: 2360, requestMs: 2554, autoMs: 2854 });
+  const manual = relayDurations(
+    { ...clock, automatic: false, firstChunkAt: 10440, requestedAt: 10300 },
+    img,
+    12800,
+    12854,
+  );
+  assert.equal(manual.autoMs, undefined);
+  assert.equal(manual.requestMs, auto.requestMs);
+  assert.equal(manual.requestMs, manual.waitMs + manual.transferDecodeMs + 54);
+  const noRequest = relayDurations({ firstChunkAt: 500, automatic: false }, {}, 960, 975);
+  assert.equal(noRequest.requestMs, undefined);
+  assert.equal(noRequest.previewMs, undefined);
+  assert.equal(noRequest.waitMs, undefined);
+  assert.equal(noRequest.transferDecodeMs, 460);
 });

@@ -2,6 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const esbuild = require('esbuild');
+const scratch = require('./helpers/test-scratch')();
 
 const VSCODE_STUB = `
 export const env = { remoteName: undefined };
@@ -26,7 +27,7 @@ let ready;
 async function load() {
   if (ready) return ready;
   ready = (async () => {
-    const outfile = path.join(__dirname, '..', 'dist', 'localLoader.node.cjs');
+    const outfile = path.join(scratch.dir, 'localLoader.node.cjs');
     await esbuild.build({
       entryPoints: [path.join(__dirname, '..', 'src/editor/localLoader.ts')],
       bundle: true,

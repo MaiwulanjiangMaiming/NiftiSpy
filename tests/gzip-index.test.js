@@ -1,21 +1,22 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const zlib = require('node:zlib');
 const esbuild = require('esbuild');
+const scratch = require('./helpers/test-scratch')();
 
 let GzipIndex;
+let getIndexCachePath;
 let loadCachedIndex;
 let saveCachedIndex;
-let tmpDir;
+const tmpDir = scratch.dir;
 let ready;
 
 async function ensureModule() {
   if (ready) return ready;
   ready = (async () => {
-    const outfile = path.join(__dirname, '..', 'dist', 'gzipIndex.node.cjs');
+    const outfile = path.join(scratch.dir, 'gzipIndex.node.cjs');
     await esbuild.build({
       entryPoints: [path.join(__dirname, '..', 'src/io/gzipIndex.ts')],
       bundle: true,
@@ -25,9 +26,9 @@ async function ensureModule() {
     });
     const mod = require(outfile);
     GzipIndex = mod.GzipIndex;
+    getIndexCachePath = mod.getIndexCachePath;
     loadCachedIndex = mod.loadCachedIndex;
     saveCachedIndex = mod.saveCachedIndex;
-    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'niftispy-gzip-'));
   })();
   return ready;
 }
@@ -78,13 +79,15 @@ test('gzip index handles leftover bits on compressible data', async () => {
   void withBits;
 });
 
-test('gzip index sidecar round-trips and rejects the old format', async () => {
+test('private gzip index round-trips and rejects the old format', async () => {
   await ensureModule();
   const raw = Buffer.alloc(256 * 1024, 7);
   const gzPath = writeGzip('cache.nii.gz', raw);
   const index = await GzipIndex.buildIndex(gzPath);
-  await saveCachedIndex(gzPath, index);
-  const loaded = await loadCachedIndex(gzPath);
+  const cache = path.join(tmpDir, 'private');
+  await saveCachedIndex(gzPath, index, cache);
+  assert.equal(fs.existsSync(gzPath + '.niftispy-index'), false);
+  const loaded = await loadCachedIndex(gzPath, cache);
   assert.ok(loaded);
   assert.equal(loaded.gzipHeaderLength, index.gzipHeaderLength);
   assert.equal(loaded.entries.length, index.entries.length);
@@ -96,8 +99,8 @@ test('gzip index sidecar round-trips and rejects the old format', async () => {
   oldCache.writeUInt32LE(fs.statSync(stale).size, 0);
   oldCache.writeDoubleLE(fs.statSync(stale).mtimeMs, 4);
   oldCache.writeUInt32LE(0, 12);
-  fs.writeFileSync(stale + '.niftispy-index', oldCache);
-  assert.equal(await loadCachedIndex(stale), null);
+  fs.writeFileSync(getIndexCachePath(stale, cache), oldCache);
+  assert.equal(await loadCachedIndex(stale, cache), null);
 });
 
 test('gzip scanRange visits the same bytes as readRange', async () => {

@@ -1,10 +1,11 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const zlib = require('node:zlib');
+const { npyFile, zipFile } = require('./helpers/numpy-fixtures');
 const esbuild = require('esbuild');
+const scratch = require('./helpers/test-scratch')();
 
 let registry;
 let ready;
@@ -12,20 +13,21 @@ let ready;
 async function load() {
   if (ready) return ready;
   ready = (async () => {
-    const outfile = path.join(__dirname, '..', 'dist', 'volumeFormats.node.cjs');
+    const outfile = path.join(scratch.dir, 'volumeFormats.node.cjs');
     await esbuild.build({
       entryPoints: [path.join(__dirname, '..', 'src/formats/registry.ts')],
       bundle: true,
       platform: 'node',
       format: 'cjs',
       outfile,
+      plugins: [scratch.isolatedCache],
     });
     registry = require(outfile);
   })();
   return ready;
 }
 
-const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'niftispy-test-'));
+const dir = scratch.dir;
 function tmp(name) {
   return path.join(dir, name);
 }
@@ -67,76 +69,6 @@ function assertVolume(parsed, { datatype = 16, offset } = {}) {
   if (offset !== undefined) assert.equal(h.voxOffset, offset);
   const values = readVoxels(parsed, Float32Array, 12);
   assert.deepEqual(Array.from(values), VALUES);
-}
-
-// ── synthetic .npy ──────────────────────────────────────────────────
-function npyFile({ descr = '<f4', fortran = false, shape, values }) {
-  const dict = `{'descr': '${descr}', 'fortran_order': ${fortran ? 'True' : 'False'}, 'shape': (${shape.join(', ')}, ), }`;
-  const raw = Buffer.from(dict, 'ascii');
-  const padding = (64 - ((10 + raw.length + 1) % 64)) % 64;
-  const header = Buffer.concat([raw, Buffer.alloc(padding, 0x20), Buffer.from('\n')]);
-  const out = Buffer.alloc(10 + header.length + values.length);
-  out.set([0x93, 0x4e, 0x55, 0x4d, 0x50, 0x59, 1, 0], 0);
-  out.writeUInt16LE(header.length, 8);
-  header.copy(out, 10);
-  values.copy(out, 10 + header.length);
-  return out;
-}
-
-// ── minimal ZIP writer for .npz ─────────────────────────────────────
-const CRC_TABLE = (() => {
-  const t = new Uint32Array(256);
-  for (let n = 0; n < 256; n++) {
-    let c = n;
-    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-    t[n] = c >>> 0;
-  }
-  return t;
-})();
-
-function crc32(buf) {
-  let c = 0xffffffff;
-  for (let i = 0; i < buf.length; i++) c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
-  return (c ^ 0xffffffff) >>> 0;
-}
-
-function zipFile(name, data, { deflate = true } = {}) {
-  const stored = deflate ? zlib.deflateRawSync(data) : data;
-  const method = deflate ? 8 : 0;
-  const nameBuf = Buffer.from(name, 'latin1');
-  const crc = crc32(data);
-
-  const local = Buffer.alloc(30);
-  local.writeUInt32LE(0x04034b50, 0);
-  local.writeUInt16LE(20, 4);
-  local.writeUInt16LE(0x800, 6);
-  local.writeUInt16LE(method, 8);
-  local.writeUInt32LE(crc, 14);
-  local.writeUInt32LE(stored.length, 18);
-  local.writeUInt32LE(data.length, 22);
-  local.writeUInt16LE(nameBuf.length, 26);
-
-  const central = Buffer.alloc(46);
-  central.writeUInt32LE(0x02014b50, 0);
-  central.writeUInt16LE(20, 4);
-  central.writeUInt16LE(20, 6);
-  central.writeUInt16LE(0x800, 8);
-  central.writeUInt16LE(method, 10);
-  central.writeUInt32LE(crc, 16);
-  central.writeUInt32LE(stored.length, 20);
-  central.writeUInt32LE(data.length, 24);
-  central.writeUInt16LE(nameBuf.length, 28);
-  central.writeUInt32LE(0, 42);
-
-  const eocd = Buffer.alloc(22);
-  eocd.writeUInt32LE(0x06054b50, 0);
-  eocd.writeUInt16LE(1, 8);
-  eocd.writeUInt16LE(1, 10);
-  eocd.writeUInt32LE(46 + nameBuf.length, 12);
-  eocd.writeUInt32LE(30 + nameBuf.length + stored.length, 16);
-  eocd.writeUInt16LE(0, 20);
-
-  return Buffer.concat([local, nameBuf, stored, central, nameBuf, eocd]);
 }
 
 test('npy: memory parse maps C-order axes and keeps an absolute offset', async () => {
@@ -936,4 +868,82 @@ test('npz: skip scalar metadata and select an image ahead of a 1D array', async 
     assertVolume(parsed);
     assert.match(parsed.header.descrip, /^vol\.npy/);
   }
+});
+
+test('npz: prefer a true 3D volume over affine metadata and thumbnails, including 4D Fortran input', async () => {
+  await load();
+  const { zipSync } = require('fflate');
+  const file = tmp('study.npz');
+  const data = floatsBE([...VALUES, ...VALUES.map((n) => n + 50)]);
+  const archive = zipSync({
+    'affine.npy': npyFile({ shape: [4, 4], values: Buffer.alloc(64) }),
+    'thumbnail.npy': npyFile({ shape: [8, 8], values: Buffer.alloc(256) }),
+    'anatomy.npy': npyFile({ descr: '>f4', fortran: true, shape: [3, 2, 2, 2], values: data }),
+  });
+  fs.writeFileSync(file, archive);
+  for (const memory of [false, true]) {
+    const { parsed } = await registry.parseVolumeFile(file, { memory });
+    assertVolume(parsed);
+    assert.equal(parsed.header.nt, 2);
+    assert.match(parsed.header.descrip, /^anatomy\.npy/);
+    assert.deepEqual(
+      [...readVoxels(parsed, Float32Array, 24)].slice(12),
+      VALUES.map((n) => n + 50),
+    );
+  }
+  // The documented filename override still allows explicitly opening a 2D member.
+  const named = tmp('thumbnail.npz');
+  fs.writeFileSync(named, archive);
+  const { parsed } = await registry.parseVolumeFile(named, { memory: true });
+  assert.match(parsed.header.descrip, /^thumbnail\.npy/);
+  assert.equal(parsed.header.nx, 8);
+});
+
+test('npz: stored arrays support direct random access at a non-aligned member offset', async () => {
+  await load();
+  const file = tmp('stored-direct.npz');
+  const member = npyFile({ shape: [2, 2, 3], values: floatsLE(VALUES) });
+  fs.writeFileSync(file, zipFile('vol.npy', member, { deflate: false }));
+  const { parsed } = await registry.parseVolumeFile(file, { memory: false });
+  assert.equal(parsed.dataPath, file);
+  assert.equal(parsed.header.voxOffset, 30 + 'vol.npy'.length + 128);
+  assertVolume(parsed);
+});
+
+test('npz: reopening a compressed member skips all source reads and a missing cache is rebuilt', async (t) => {
+  await load();
+  const file = tmp('reopen.npz');
+  fs.writeFileSync(file, zipFile('scan.npy', npyFile({ shape: [2, 2, 3], values: floatsLE(VALUES) })));
+  const parse = async () => (await registry.parseVolumeFile(file, { memory: false })).parsed;
+  const first = await parse();
+  const open = fs.promises.open;
+  const readFile = fs.promises.readFile;
+  let sourceReads = 0;
+  t.mock.method(fs.promises, 'open', function (name, ...args) {
+    if (name === file) sourceReads++;
+    return open.call(this, name, ...args);
+  });
+  t.mock.method(fs.promises, 'readFile', function (name, ...args) {
+    if (name === file) sourceReads++;
+    return readFile.call(this, name, ...args);
+  });
+  const hit = await parse();
+  assert.equal(hit.dataPath, first.dataPath);
+  assert.equal(sourceReads, 0);
+  fs.rmSync(hit.dataPath);
+  const opened = await Promise.all([parse(), parse(), parse()]);
+  assert.equal(sourceReads, 1);
+  for (const image of opened) assertVolume(image);
+});
+
+test('npz: the central directory can exceed the ZIP footer search window', async () => {
+  await load();
+  const { zipSync } = require('fflate');
+  const entries = {};
+  for (let n = 0; n < 4700; n++) entries['notes/' + n + '.txt'] = new Uint8Array();
+  entries['vol.npy'] = npyFile({ shape: [2, 2, 3], values: floatsLE(VALUES) });
+  const file = tmp('long-directory.npz');
+  fs.writeFileSync(file, zipSync(entries, { level: 0 }));
+  const { parsed } = await registry.parseVolumeFile(file, { memory: false });
+  assertVolume(parsed);
 });

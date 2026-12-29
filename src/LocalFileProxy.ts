@@ -83,7 +83,7 @@ export class LocalFileProxy {
   private readonly localPreviewHost: LocalPreviewHost;
 
   constructor(
-    _volumeCache?: VolumeCache,
+    private readonly volumeCache?: VolumeCache,
     /**
      * Optional per-request trace sink (route + status + latency). The webview
      * lives on another machine in Remote-SSH, so the only way to tell whether
@@ -365,6 +365,7 @@ export class LocalFileProxy {
     if (entry.gzipScan) return entry.gzipScan;
     entry.gzipController = new AbortController();
     const session = GzipScanSession.start(fsPath, entry.gzipController.signal, onProgress, {
+      reserveMemory: this.volumeCache?.reserveScanMemory?.bind(this.volumeCache),
       directory: vscode.workspace.getConfiguration('niftispy').get<string>('remoteCacheDirectory', '') || undefined,
       budgetBytes:
         Math.max(0, vscode.workspace.getConfiguration('niftispy').get<number>('remoteCacheBudgetMB', 4096)) *
@@ -391,7 +392,7 @@ export class LocalFileProxy {
   private readonly maxConcurrentRequests = 32;
   private activeRequests = 0;
 
-  async validateEntrySource(entry: FileEntry): Promise<void> {
+  async validateEntrySource(entry: FileEntry, opened?: fs.Stats): Promise<void> {
     if (!entry.dataUri.fsPath || !['file', 'vscode-remote'].includes(entry.dataUri.scheme)) return;
     const st = await fs.promises.stat(entry.dataUri.fsPath);
     const stamp = sourceVersion(entry.dataUri, st);
@@ -399,6 +400,7 @@ export class LocalFileProxy {
       ? sourceVersion(entry.uri, await fs.promises.stat(this.headerPath(entry)))
       : undefined;
     if (
+      (opened && sourceVersion(entry.dataUri, opened) !== stamp) ||
       (entry.sourceStamp && stamp !== entry.sourceStamp) ||
       (entry.headerStamp && headerStamp !== entry.headerStamp)
     ) {
@@ -831,6 +833,7 @@ export class LocalFileProxy {
   async extractPreviewForWebview(
     entryId: string,
     signal?: AbortSignal,
+    axialFirst = false,
   ): Promise<{
     header: NiiHeader;
     slices: { axial: Float32Array; coronal: Float32Array; sagittal: Float32Array };
@@ -840,6 +843,7 @@ export class LocalFileProxy {
     slope: number;
     inter: number;
     partialPreview?: boolean;
+    axialFirst?: boolean;
   } | null> {
     const entry = this.files.get(entryId);
     if (!entry) return null;
@@ -864,22 +868,42 @@ export class LocalFileProxy {
         const axMid = Math.floor(nz / 2);
         const coMid = Math.floor(ny / 2);
         const saMid = Math.floor(nx / 2);
+        // On large raw frames, reading the middle sagittal slice can touch
+        // almost every page. Show the contiguous plane first and let the
+        // normal cancellable slice requests fill in the other two views.
+        const early =
+          axialFirst &&
+          !entry.separateImg &&
+          (entry.hostHeader || /\.nii$/i.test(fsPath)) &&
+          nx * ny * nz * header.bytesPerVoxel >= 64 * 1024 ** 2;
+        const axial = extractLocalSlice(fsPath, header, 'axial', axMid, 0, 1, signal);
+        if (early) {
+          const plane = await axial;
+          if (plane) {
+            const { min, max } = computeSliceMinMax(plane);
+            // Constant or empty centre slices need the other planes to set a useful window.
+            if (plane.some((v) => Number.isFinite(v) && v > min)) {
+              return {
+                header,
+                slices: { axial: plane, coronal: new Float32Array(0), sagittal: new Float32Array(0) },
+                globalMin: min,
+                globalMax: max,
+                sliceIdx: { axial: axMid, coronal: coMid, sagittal: saMid },
+                slope: header.scl_slope || 1,
+                inter: header.scl_inter || 0,
+                partialPreview: true,
+                axialFirst: true,
+              };
+            }
+          }
+        }
         const [axialSlice, coronalSlice, sagittalSlice] = await Promise.all([
-          extractLocalSlice(fsPath, header, 'axial', axMid, 0, 1, signal),
+          axial,
           extractLocalSlice(fsPath, header, 'coronal', coMid, 0, 1, signal),
           extractLocalSlice(fsPath, header, 'sagittal', saMid, 0, 1, signal),
         ]);
         if (!axialSlice || !coronalSlice || !sagittalSlice) throw new Error('Incomplete image preview');
-
-        let min = Infinity,
-          max = -Infinity;
-        for (const s of [axialSlice, coronalSlice, sagittalSlice]) {
-          for (let i = 0; i < s.length; i++) {
-            if (s[i] < min) min = s[i];
-            if (s[i] > max) max = s[i];
-          }
-        }
-
+        const { min, max } = computeSliceMinMax(axialSlice, coronalSlice, sagittalSlice);
         return {
           header,
           slices: { axial: axialSlice, coronal: coronalSlice, sagittal: sagittalSlice },

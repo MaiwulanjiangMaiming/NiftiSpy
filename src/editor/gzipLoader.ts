@@ -20,7 +20,7 @@ export class GzipVolumeLoader {
    * Single-pass streaming gzip load: decompresses the file once,
    * sends z=0 preview as soon as available, and returns the full
    * decompressed data. Eliminates the previous double-read bug.
-   * Also computes min/max during decompression (full scan, free).
+   * Samples the display range once after decompression.
    */
   async streamingLocalGzLoad(
     webview: vscode.Webview,
@@ -164,12 +164,9 @@ export class GzipVolumeLoader {
           return;
         }
         const tStatsStart = performance.now();
-        // Compute min/max in a single pass over the fully decompressed data.
-        // This is "free" — we're already touching the data once for cache,
-        // and it gives exact stats (vs. the sampled computeVoxelStats).
         let stats;
         try {
-          stats = computeVoxelStats(rawData, header, fsPath);
+          stats = computeVoxelStats(rawData, header);
         } catch (err) {
           reject(err);
           return;
@@ -270,7 +267,7 @@ export class GzipVolumeLoader {
 
     // ── 4. Compute min/max stats ──
     const tStatsStart = performance.now();
-    const stats = computeVoxelStats(rawData, header, fsPath);
+    const stats = computeVoxelStats(rawData, header);
     const tStatsEnd = performance.now();
 
     // ── 5. Report timings ──
@@ -380,9 +377,9 @@ export class GzipVolumeLoader {
     this.host.sendEarlyPreviewFromBuffer(webview, header, decompressedBuf, signal);
     const tPreviewSent = performance.now();
 
-    // ── 5. Compute min/max stats (full scan, free) ──
+    // ── 5. Sample display range ──
     const tStatsStart = performance.now();
-    const stats = computeVoxelStats(rawData, header, fsPath);
+    const stats = computeVoxelStats(rawData, header);
     const tStatsEnd = performance.now();
 
     // ── 6. Report timings ──
@@ -417,37 +414,27 @@ export class GzipVolumeLoader {
     return { rawData, header, stats, timing };
   }
 
-  /**
-   * JS-only one-shot gzip decompression for small local .nii.gz files.
-   *
-   * Uses Node.js fs.readFile + zlib.gunzipSync — no native module required.
-   * Eliminates the stream startup overhead (createReadStream + pipe +
-   * event-loop scheduling) that dominates small-file load time.
-   *
-   * Benchmark on 4.8MB file (Remote-SSH Linux, no native):
-   *   streaming: 60-80ms (stream startup ~45ms + gunzip ~15ms)
-   *   js-oneshot: 15-20ms (readFile ~5ms + gunzipSync ~10ms)
-   *
-   * No early preview: the full volume is ready in <25ms, so sending a
-   * z=0 partial preview would be pure waste (postMessage overhead > gain).
-   * The webview already ignores partialPreview messages.
-   *
-   * Fallback: if gunzipSync fails (rare; corrupt or multi-stream gzip),
-   * the caller falls back to streamingLocalGzLoad.
-   */
+  /** Async zlib for compact inputs. Large expansions switch to the
+   * cancellable streaming path, even if the compressed file is tiny. */
   async jsOneshotLocalGzLoad(
     webview: vscode.Webview,
     fsPath: string,
     signal: AbortSignal,
   ): Promise<GzipLoadResult | null> {
+    if (signal.aborted) return null;
     const tStart = performance.now();
-    // 1. Single readFile — no stream, no pipe, no event-loop scheduling.
     const compressed = await fs.promises.readFile(fsPath);
     if (signal.aborted) return null;
     const tFsEnd = performance.now();
-
-    // 2. Synchronous gunzip — single V8→zlib call, no 'data' events.
-    const decompressed = zlib.gunzipSync(compressed);
+    const max = 64 * 1024 * 1024;
+    if (compressed.length >= 4 && compressed.readUInt32LE(compressed.length - 4) > max)
+      return this.streamingLocalGzLoad(webview, fsPath, signal);
+    const decompressed = await new Promise<Buffer>((resolve, reject) => {
+      zlib.gunzip(compressed, { maxOutputLength: max, chunkSize: 256 * 1024 }, (err, bytes) =>
+        err ? reject(err) : resolve(bytes),
+      );
+    });
+    if (signal.aborted) return null;
     const tDecompressEnd = performance.now();
 
     const rawData: Uint8Array = new Uint8Array(decompressed.buffer, decompressed.byteOffset, decompressed.byteLength);
@@ -457,14 +444,12 @@ export class GzipVolumeLoader {
     const header = this.host.parseHeader(rawData);
     const tHeaderEnd = performance.now();
     if (!header) {
-      throw new Error('Failed to parse NIfTI header after gunzipSync');
+      throw new Error('Failed to parse decompressed NIfTI header');
     }
 
-    // 4. No early preview — full volume ready in <25ms, preview is waste.
-
-    // 5. Compute min/max stats.
+    // Compute min/max stats.
     const tStatsStart = performance.now();
-    const stats = computeVoxelStats(rawData, header, fsPath);
+    const stats = computeVoxelStats(rawData, header);
     const tStatsEnd = performance.now();
 
     return {
@@ -480,14 +465,8 @@ export class GzipVolumeLoader {
         statsCompute: +(tStatsEnd - tStatsStart).toFixed(1),
         decompressedBytes: rawData.byteLength,
         nativeBackend: 'system-zlib',
-        asyncPath: false,
+        asyncPath: true,
       },
     };
   }
-
-  /**
-   * Send z=0 axial preview from a contiguous decompressed buffer.
-   * Accepts a Buffer (not Buffer[]) so the pre-alloc path can pass a
-   * zero-copy subarray view of outputBuf instead of concatenating chunks.
-   */
 }

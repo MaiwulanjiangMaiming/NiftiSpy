@@ -1,58 +1,64 @@
-const path = require('path');
-const zlib = require('zlib');
-const fs = require('fs');
-const native = require(path.join(__dirname, '..', 'niftispy_native.darwin-arm64.node'));
+#!/usr/bin/env node
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const zlib = require('node:zlib');
 
-const TEST_FILE = '/Users/rock/Documents/PKU_projects/GRAFT-MRI/graft_v2.1/results/recon_hr.nii.gz';
-
-async function main() {
-  console.log('Verifying parallel decompression correctness...\n');
-
-  // 1. Reference: Node.js zlib
-  console.log('  [1/3] Computing reference (zlib.gunzipSync)...');
-  const compressed = fs.readFileSync(TEST_FILE);
-  const ref = zlib.gunzipSync(compressed);
-  console.log(`  Reference size: ${ref.length} bytes`);
-
-  // 2. libdeflate oneshot
-  console.log('  [2/3] Verifying libdeflate oneshot...');
-  const oneshot = await native.fastDecompressGzipFileAsync(TEST_FILE);
-  console.log(`  Oneshot size: ${oneshot.length} bytes`);
-  let match = true;
-  for (let i = 0; i < ref.length; i++) {
-    if (ref[i] !== oneshot[i]) {
-      console.log(`  MISMATCH at byte ${i}: ref=${ref[i]}, oneshot=${oneshot[i]}`);
-      match = false;
-      break;
-    }
-  }
-  console.log(`  Oneshot matches zlib: ${match ? '✓ YES' : '✗ NO'}`);
-
-  // 3. rusty-rapidgzip parallel
-  console.log('  [3/3] Verifying rusty-rapidgzip parallel...');
-  const parallel = await native.fastDecompressGzipParallelAsync(TEST_FILE);
-  console.log(`  Parallel size: ${parallel.length} bytes`);
-  match = true;
-  for (let i = 0; i < ref.length; i++) {
-    if (ref[i] !== parallel[i]) {
-      console.log(`  MISMATCH at byte ${i}: ref=${ref[i]}, parallel=${parallel[i]}`);
-      match = false;
-      break;
-    }
-  }
-  console.log(`  Parallel matches zlib: ${match ? '✓ YES' : '✗ NO'}`);
-
-  // Verify header parsing works
-  console.log('\n  Verifying NIfTI header parsing on parallel output...');
-  const header = native.parseHeader(Buffer.from(parallel));
-  if (header) {
-    const h = JSON.parse(header);
-    console.log(`  ✓ Header parsed: ${h.nx}x${h.ny}x${h.nz}, datatype=${h.datatype}`);
-  } else {
-    console.log('  ✗ Header parse failed');
-  }
-
-  console.log('\n✓ All correctness checks passed!');
+function binding() {
+  const abi = process.platform === 'linux' ? '-gnu' : process.platform === 'win32' ? '-msvc' : '';
+  const file = path.resolve(__dirname, '..', `niftispy_native.${process.platform}-${process.arch}${abi}.node`);
+  return require(fs.existsSync(file) ? file : '../native/index.node');
 }
 
-main().catch(console.error);
+function synthetic() {
+  const raw = Buffer.alloc(352 + 256 * 256 * 128 * 2);
+  raw.writeInt32LE(348);
+  [3, 256, 256, 128, 1, 1, 1, 1].forEach((n, i) => raw.writeInt16LE(n, 40 + i * 2));
+  raw.writeInt16LE(512, 70);
+  raw.writeInt16LE(16, 72);
+  for (let i = 0; i < 8; i++) raw.writeFloatLE(1, 76 + 4 * i);
+  raw.writeFloatLE(352, 108);
+  raw.write('n+1\0', 344);
+  for (let i = 0; i < (raw.length - 352) / 2; i++) {
+    const x = (i & 255) - 128,
+      y = ((i >> 8) & 255) - 128,
+      z = (i >> 16) - 64;
+    raw.writeUInt16LE(x * x + y * y + z * z, 352 + i * 2);
+  }
+  return zlib.gzipSync(raw, { level: 2 });
+}
+
+async function verify(file, native) {
+  const ref = zlib.gunzipSync(fs.readFileSync(file));
+  for (const method of ['fastDecompressGzipFileAsync', 'fastDecompressGzipParallelAsync']) {
+    const data = await native[method](file);
+    assert.equal(data.length, ref.length, method + ' returned an unexpected byte count');
+    assert.ok(ref.equals(data), method + ' disagrees with zlib');
+    const h = JSON.parse(native.parseHeader(data));
+    assert.ok(h && h.nx > 0 && h.ny > 0 && h.nz > 0, 'Invalid NIfTI header');
+  }
+  return ref.length;
+}
+
+async function run(input, benchmark) {
+  const native = binding();
+  const directory = !input && fs.mkdtempSync(path.join(os.tmpdir(), 'niftispy-gzip-'));
+  try {
+    const file = input ? path.resolve(input) : path.join(directory, 'synthetic.nii.gz');
+    if (directory) fs.writeFileSync(file, synthetic());
+    const bytes = await verify(file, native);
+    console.log(`Verified both gzip decoders against zlib and parsed the header (${bytes} bytes).`);
+    if (benchmark) await benchmark(native, file, bytes);
+  } finally {
+    if (directory) fs.rmSync(directory, { recursive: true, force: true });
+  }
+}
+
+module.exports = { run, verify };
+if (require.main === module) {
+  run(process.argv[2]).catch((err) => {
+    console.error(err.message);
+    process.exitCode = 1;
+  });
+}

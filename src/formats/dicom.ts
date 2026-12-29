@@ -2,14 +2,13 @@ import * as fs from 'fs';
 import {
   cross3,
   ensureLittleEndian,
-  fileStamp,
+  materializeVolume,
   lpsToRas,
   makeNiftiHeader,
   normalize3,
   readRange,
   sformFromDirections,
   tempFilesFor,
-  writeTempVolume,
 } from './header';
 import type { ParseOptions, ParsedVolume, VolumeFormat } from './types';
 
@@ -208,14 +207,16 @@ export const dicomFormat: VolumeFormat = {
     const packedWords = !syntax.littleEndian && bpv === 1 && scan.wordPixels;
     const readLength = packedWords ? voxelBytes + (voxelBytes % 2) : voxelBytes;
     if (readLength > scan.pixelLength) throw new Error('truncated DICOM pixel word');
-    const raw = await readRange(filePath, scan.pixelOffset, scan.pixelOffset + readLength);
-    if (raw.length !== readLength) throw new Error('truncated DICOM pixel data');
-    const little = syntax.littleEndian ? raw : ensureLittleEndian(raw, packedWords ? 2 : bpv).subarray(0, voxelBytes);
-    if (needsUnpack) unpackStoredBits(little, bpv, stored, signed);
+    const decode = async () => {
+      const raw = await readRange(filePath, scan.pixelOffset, scan.pixelOffset + readLength);
+      if (raw.length !== readLength) throw new Error('truncated DICOM pixel data');
+      const little = syntax.littleEndian ? raw : ensureLittleEndian(raw, packedWords ? 2 : bpv).subarray(0, voxelBytes);
+      if (needsUnpack) unpackStoredBits(little, bpv, stored, signed);
+      return little;
+    };
     header.voxOffset = 0;
-    if (opts.memory) return { header, rawData: little };
-    const stamp = await fileStamp([filePath]);
-    const temp = await writeTempVolume(little, stamp ? `dcm:v3:${stamp}:${stored}:${datatype}` : undefined);
+    if (opts.memory) return { header, rawData: await decode() };
+    const temp = await materializeVolume([filePath], `dcm:v3:${stored}:${datatype}`, voxelBytes, decode);
     return { header, dataPath: temp, tempFiles: tempFilesFor(temp) };
   },
 };

@@ -32,7 +32,6 @@ async function viewerHarness() {
   const cache = new slices.HostSliceCache(1024 * 1024, 16);
   const pending = new Map();
   const inflight = new Map();
-  const prefetchTimers = new Map();
   const ctx = sourceRuntime(
     'webview/viewer.ts',
     [
@@ -40,6 +39,9 @@ async function viewerHarness() {
       'cancelHostSliceRequest',
       'requestSliceFromHost',
       'sendHostSlicePrefetch',
+      'trackHostPrefetch',
+      'scheduleHostSlicePrefetch',
+      'primeHostNeighbours',
       'handleSliceResponse',
       'resetHostSlicePending',
       'resetHostSliceState',
@@ -49,6 +51,7 @@ async function viewerHarness() {
       HOST_SLICE_TRANSPORT: 2,
       hostSliceGzipSupported: slices.hostSliceGzipSupported,
       hostSliceKey: slices.hostSliceKey,
+      planHostPrefetch: slices.planHostPrefetch,
       decodeHostSliceMessage: slices.decodeHostSliceMessage,
       hostSliceCache: cache,
       hostSlicePending: pending,
@@ -59,7 +62,13 @@ async function viewerHarness() {
       timeIdx: 0, sliceAbortControllers:new Map(), interactiveAxes:new Set(),sliceQualityTimers:{},
       isGzip: false,
       hostPrefetchInflight: inflight,
-      hostPrefetchTimers: prefetchTimers,
+      navigationCache: new Map(),
+      header: {nt:12},
+      sliceIdx: {axial:4,coronal:5,sagittal:6},
+      shouldAutoloadFullVolume:()=>false, isVerySlowLink:()=>false,
+      getAxisGeometry: () => ({width:128, height:128, maxIndex:64}),
+      bandwidthEstimator: {qualityLevel:'high'},
+      lastPlaneTime: {}, missStartedAt: {},
       hostPrefetchLastIndex: {},
       hostPrefetchDirection: {},
       hostSliceSlow: {},
@@ -252,4 +261,74 @@ test('a resolved request no longer emits a cancel when its axis controller is ab
   controller.abort();
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(sent.length, before, 'the settled request must not post sliceCancel');
+});
+
+test('scrolling into a predicted timepoint reuses its request even during asynchronous decoding', async () => {
+  const {ctx, sent, inflight, pending, cache} = await viewerHarness();
+  ctx.timeIdx = 3;
+  ctx.scheduleHostSlicePrefetch('sagittal', 7, true);
+  assert.deepEqual(sent.map(m=>[m.index,m.timeIdx,m.factor]), [[7,4,1],[7,5,1],[7,6,1]]);
+  const response = ctx.handleSliceResponse({
+    ...sent[0], width: 2, height: 2, data: Float32Array.of(3,4,5,6).buffer,
+  });
+  ctx.timeIdx = 4;
+  const joined = ctx.requestSliceFromHost('sagittal',1,7,new AbortController().signal);
+  assert.equal(sent.length,3);
+  assert.equal(pending.size,1);
+  assert.equal(inflight.size,2);
+  await response;
+  assert.equal((await joined).data[2],5);
+  assert.equal(pending.size,0);
+  assert.ok(cache.has('e1|sagittal|7|f1|t4'));
+  assert.ok(!cache.has('e1|sagittal|7|f1|t3'));
+  ctx.resetHostSliceState();
+});
+
+test('fast reversal can reclaim an exact plane that left the viewport without duplicating it', async () => {
+  const {ctx,sent,pending,inflight} = await viewerHarness();
+  const ctl = new AbortController();
+  const old = ctx.requestSliceFromHost('axial',1,7,ctl.signal,0,true);
+  ctl.abort();
+  await assert.rejects(old, {name:'AbortError'});
+  assert.equal(inflight.size,1);
+  const again = ctx.requestSliceFromHost('axial',1,7,new AbortController().signal);
+  assert.equal(sent.length,1);
+  await ctx.handleSliceResponse({...sent[0],width:1,height:1,data: Float32Array.of(21).buffer});
+  assert.equal((await again).data[0],21);
+  assert.equal(pending.size + inflight.size,0);
+});
+
+test('a cached scroll advances a bounded spatial window and never triggers whole-stream speculative reads',async()=>{
+  const {ctx,sent,cache,inflight}=await viewerHarness();
+  ctx.isGzip=true;
+  ctx.scheduleHostSlicePrefetch('coronal', 4, false);
+  assert.equal(sent.length,0);
+  ctx.hostSliceSlowKnown.coronal=true;
+  cache.set('e1|coronal|5|f1|t0',{data:Float32Array.of(7),width:1,height:1,factor:1});
+  ctx.scheduleHostSlicePrefetch('coronal', 4, false);
+  ctx.scheduleHostSlicePrefetch('coronal', 5, false);
+  assert.deepEqual(sent.map(m=>m.index), [6,7,8,9,10,11]);
+  ctx.scheduleHostSlicePrefetch('coronal', 4, false);
+  assert.equal(sent.filter(m=>m.type==='sliceCancel').length,6);
+  assert.equal(inflight.size,4);
+  ctx.resetHostSliceState();
+});
+
+test('only prime a bounded set of neighbours while staying in slice mode',async()=>{
+ const {ctx,sent} = await viewerHarness();
+ ctx.shouldAutoloadFullVolume=()=>true;
+ ctx.primeHostNeighbours();
+ assert.equal(sent.length,0);
+ ctx.shouldAutoloadFullVolume=()=>false;
+ ctx.primeHostNeighbours();
+ ctx.primeHostNeighbours();
+ assert.equal(sent.length,9);
+ assert.equal(sent.filter(m=>m.timeIdx===1).length,3);
+ assert.ok(sent.every(m=>m.factor===1 && m.prefetch));
+ ctx.resetHostSliceState();
+ ctx.getAxisGeometry=()=>({width:512,height:512,maxIndex:64});
+ sent.length=0;
+ ctx.primeHostNeighbours();
+ assert.equal(sent.length,2);
+ ctx.resetHostSliceState();
 });

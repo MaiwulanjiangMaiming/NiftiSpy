@@ -1,8 +1,9 @@
-import { RelayTransfer, type RelayChunk } from './viewer/relayTransfer';
+import { RelaySession } from './viewer/relaySession';
+import type { RelayChunk } from './viewer/relayTransfer';
 import { volumeView, volumeLayout } from '../src/nifti/voxelData';
-import { NiiHeader, DATATYPE_NAMES, parseNiiHeader } from './nii-parser';
+import { NiiHeader, DATATYPE_NAMES } from './nii-parser';
 import { errorMessage, isAbortError } from '../src/errors';
-import { navigationSlice, readNavigationVolume } from './viewer/navigation';
+import { NavigationCache, navigationSlice, readNavigationVolume } from './viewer/navigation';
 import type { Axis, TypedArray, VolumeImage } from './viewer/types';
 import { toGpuTypedArray } from './viewer/types';
 import { RegistrationController, matchesAlignmentReference } from './viewer/registration';
@@ -10,13 +11,15 @@ import { CompareRenderer } from './viewer/compareRenderer';
 import { WebGPURenderer } from './webgpuRenderer';
 import { WebGLRenderer } from './viewer/webglRenderer';
 import { COLORMAPS } from './viewer/colormaps';
-import { computeMIP, rotAxisAngle, mul3 } from './viewer/mip';
+import { MipRunner } from './viewer/mipRunner';
+import { rotAxisAngle, mul3 } from './viewer/mip';
 import { drawMeasurements, type Measurement } from './viewer/measure';
 import { showToast, initTooltipSystem } from './viewer/ui';
-import { Float32Pool, BandwidthEstimator } from './viewer/pools';
+import { BandwidthEstimator } from './viewer/pools';
 import {
   HostSliceCache,
   decodeHostSliceMessage,
+  inflateGzipSlice,
   hostSliceGzipSupported,
   hostSliceKey,
   planHostPrefetch,
@@ -33,10 +36,11 @@ import {
 import { VolumeRaycaster } from './volumeRaycaster';
 import { getVolumeCacheDB, makeTypedArrayFromBuffer } from './SliceCacheDB';
 import { shouldAutoloadFullVolume as evaluateFullVolumePolicy, SLICE_MODE_MIN_BYTES } from '../src/volumePolicy';
-import { initWasmBindings, getWasmBindings } from './wasmBridge';
+import { PaintQueue } from './viewer/paintQueue';
+import { PlanePainter, fitCanvas, paintMinimap } from './viewer/pixels';
+import { PlaneCache, objectId } from './viewer/planeCache';
+import { initWasmBindings } from './wasmBridge';
 import {
-  concatUint8Chunks,
-  computeVolumeStatsWebview,
   decodePreviewBinary,
   decodePreviewFrame,
   sliceHasSignal,
@@ -56,6 +60,7 @@ declare function acquireVsCodeApi(): VsCodeApi;
 const vscode = acquireVsCodeApi();
 
 interface SliceFrame {
+  scannedRows?: number;
   approximate?: boolean;
   index: number;
   time: number;
@@ -124,7 +129,14 @@ interface CacheStatsMessage {
   cacheEntries?: number;
 }
 
+interface RelayClock {
+  firstChunkAt: number;
+  requestedAt?: number;
+  automatic: boolean;
+}
+
 interface CachedVolumeMessage {
+  relayClock?: RelayClock;
   loadId?: string;
   header: NiiHeader;
   globalMin: number;
@@ -177,48 +189,7 @@ let volumeData:
   | Float32Array
   | Float64Array
   | null = null;
-let sharedVolumeSource: TypedArray | null = null;
-let sharedVolumeBuffer: SharedArrayBuffer | null = null;
-let offscreenCanvas2D: HTMLCanvasElement | null = null;
-let sabAvailable = false;
-
-try {
-  sabAvailable = typeof SharedArrayBuffer !== 'undefined';
-} catch {
-  sabAvailable = false;
-}
-
-function verifySABSupport(): boolean {
-  try {
-    new SharedArrayBuffer(1024);
-    // If we got here, SAB is available
-    sabAvailable = true;
-    return true;
-  } catch (err) {
-    console.warn('[NiftiSpy] SharedArrayBuffer not available:', errorMessage(err));
-    sabAvailable = false;
-    return false;
-  }
-}
-
-// Verify SAB support on load
-verifySABSupport();
-
-function createSharedVolumeBuffer(data: TypedArray): SharedArrayBuffer | null {
-  if (!sabAvailable) return null;
-  try {
-    // Reserve 8 bytes at the front for metadata (avoid corrupting first voxel)
-    const HEADER_BYTES = 8;
-    const sab = new SharedArrayBuffer(HEADER_BYTES + data.byteLength);
-    // Write body after header
-    const bodyBytes = new Uint8Array(sab, HEADER_BYTES);
-    const srcBytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-    bodyBytes.set(srcBytes);
-    return sab;
-  } catch {
-    return null;
-  }
-}
+const sabAvailable = typeof SharedArrayBuffer !== 'undefined';
 let dataSlope = 1;
 let dataInter = 0;
 let globalMin = 0;
@@ -317,6 +288,8 @@ const hostSlicePending = new Map<number, PendingHostSlice>();
 const hostSliceCache = new HostSliceCache();
 
 interface HostPrefetchEntry {
+  timeIdx: number;
+  superseded?: boolean;
   requestId: number;
   axis: Axis;
   index: number;
@@ -324,7 +297,8 @@ interface HostPrefetchEntry {
   timer: number;
 }
 const hostPrefetchInflight = new Map<string, HostPrefetchEntry>();
-const hostPrefetchTimers = new Map<Axis, number>();
+const lastPlaneTime: Partial<Record<Axis, number>> = {};
+const missStartedAt: Partial<Record<Axis, number>> = {};
 const hostPrefetchLastIndex: Partial<Record<Axis, number>> = {};
 const hostPrefetchDirection: Partial<Record<Axis, 1 | -1>> = {};
 // Coronal/sagittal planes of a gzip source without a seekable cache require a
@@ -567,7 +541,8 @@ function requestDiskCacheStats(): void {
 function publishPerfMonitor() {
   win.__niftiPerf = {
     renderBackend,
-    glAxes: Object.values(glRenderers).filter((r) => r?.isReady()).length,
+    glAxes: sliceGL?.isReady() ? 3 : 0,
+    glContexts: sliceGL?.isReady() ? 1 : 0,
     previewLoads: [...perfMonitor.previewLoads],
     fullLoads: [...perfMonitor.fullLoads],
     sliceTimings: [...perfMonitor.sliceTimings],
@@ -582,12 +557,14 @@ function publishPerfMonitor() {
     fps: fpsCounter.getFPS(),
     memory: {
       totalVolumeBytes,
+      residentVolumeBytes: images.reduce((sum, img) => sum + (img.data?.buffer.byteLength ?? 0), 0),
+      residentBudgetBytes,
       sharedBufferBytes,
       workerCopyBytes,
       sabAvailable,
       savedBytes: workerCopyBytes > 0 ? workerCopyBytes - sharedBufferBytes : 0,
     },
-    prefetch: prefetchStats.getStats(),
+    prefetch: sliceRenderCache.getStats(),
     diskCache: { ...diskCacheStats },
   };
   // Request fresh stats from workers for next publish
@@ -624,11 +601,17 @@ let sidebarCollapsed = false;
 let sidebarWidth = 180;
 
 const perfProfile = detectPerformance();
-const sliceRenderCache = new Map<string, { canvas: HTMLCanvasElement; timestamp: number }>();
-const MAX_SLICE_CACHE = perfProfile.tier === 'high' ? 64 : perfProfile.tier === 'medium' ? 32 : 16;
+// Soft ceiling for reloadable volumes. Never drop the visible image, the
+// compared pair, a running operation or an image without a reload path.
+const residentBudgetBytes = Math.min(1024, Math.max(256, perfProfile.memoryMB / 4)) * 1024 * 1024;
+const planeBudgetMiB = perfProfile.tier === 'high' ? 48 : perfProfile.tier === 'medium' ? 24 : 12;
+const sliceRenderCache = new PlaneCache(planeBudgetMiB * 1024 * 1024, 64);
+const slicePainter = new PlanePainter();
 const PRELOAD_RANGE = perfProfile.tier === 'high' ? 5 : perfProfile.tier === 'medium' ? 3 : 1;
 
-const glRenderers: Partial<Record<Axis | 'mip', WebGLRenderer>> = {};
+// Each GL pass blits into a different visible Canvas2D surface. Since the
+// passes are synchronous, all axes can share one private context and texture.
+let sliceGL: WebGLRenderer | undefined;
 const webgpuRenderers: Partial<Record<Axis, WebGPURenderer>> = {};
 let webgpuAvailable = false;
 let webgpuChecked = false;
@@ -660,14 +643,13 @@ applyRenderBackend('auto');
 
 let volumeRaycaster: VolumeRaycaster | null = null;
 let renderMode: 'slice' | 'volume' = 'slice';
-let mipInitialized = false; // lazy init: MIP panel content rendered on demand
+let mipInitialized = false;
 let volumeRotationMatrix = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]) as Float32Array;
 let volumeZoom = 1.0;
 let isDraggingVolume = false;
 let lastVolumeMouseX = 0;
 let lastVolumeMouseY = 0;
 
-const float32Pool = new Float32Pool();
 const bandwidthEstimator = new BandwidthEstimator();
 
 function shouldAutoloadFullVolume(): boolean {
@@ -952,7 +934,7 @@ const compareRenderer = new CompareRenderer({
   }),
   getWindow: () => ({ width: windowWidth, level: windowLevel }),
   isCrosshairVisible: () => crosshairVisible,
-  isMipInitialized: () => mipInitialized,
+  isMipInitialized: () => mipInitialized && fullVolumeLoaded,
   paintMIP: () => paintMIP(),
   updateAllInfo: () => updateAllInfo(),
   updateDirectionLabels: (axis) => updateDirectionLabels(axis),
@@ -1233,8 +1215,6 @@ async function ensureAllSliceWorkers(): Promise<void> {
 function broadcastToSliceWorkers(message: Record<string, unknown>): void {
   if (message.type === 'setFileHash') {
     SliceWorkerPool.identity = message;
-    sharedVolumeSource = null;
-    sharedVolumeBuffer = null;
   }
   if (slicePool) slicePool.broadcast(message);
   for (const worker of sliceWorkers) {
@@ -1287,7 +1267,10 @@ function onUserScrollSlices(): void {
   sliceDiag('scroll', '[slice] user scroll');
   // A wheel event should not keep cancelling the only download that
   // will remove the network from subsequent scrolls.
-  if (!deferFullVolume) cancelAutoVolumeLoads();
+  if (fullVolumeLoaded && preloadTimer !== null) {
+    window.clearTimeout(preloadTimer);
+    preloadTimer = null;
+  }
 }
 
 function cancelQueuedVolumeLoads(exceptKey?: string): void {
@@ -1355,7 +1338,7 @@ function queueVolumeLoad<T>(
 }
 
 function evictInactiveImageData(preferredIndices: number[] = []) {
-  const keep = new Set(preferredIndices);
+  const keep = new Set([activeImageIdx, ...preferredIndices]);
   if (compareMode && images.length >= 2) {
     // Protect the actual compare pair — not positions 0/1, which are
     // unrelated when the user compared e.g. images 3 and 5.
@@ -1363,16 +1346,37 @@ function evictInactiveImageData(preferredIndices: number[] = []) {
     keep.add(compareIdxB);
   }
   const loaded = images.map((img, idx) => ({ img, idx })).filter(({ img }) => !!img.data);
-  if (loaded.length <= MAX_RESIDENT_IMAGE_DATA) return;
-  loaded
-    .filter(({ idx }) => !keep.has(idx))
-    .sort((a, b) => a.img.lastAccess - b.img.lastAccess)
-    .slice(0, Math.max(0, loaded.length - MAX_RESIDENT_IMAGE_DATA))
-    .forEach(({ img }) => {
-      img.data = null;
-      if (img.state === 'ready') img.state = 'preview';
-      perfMonitor.evictions++;
-    });
+  let count = loaded.length;
+  let bytes = loaded.reduce((sum, { img }) => sum + img.data!.buffer.byteLength, 0);
+  if (count <= MAX_RESIDENT_IMAGE_DATA && bytes <= residentBudgetBytes) return;
+  // Compare mode becomes visible only after both selected images resolve.
+  // Hold the first one while the second is still loading.
+  if (
+    !compareMode &&
+    images[compareIdxA]?.selected &&
+    images[compareIdxB]?.selected &&
+    (images[compareIdxA]?.loadPromise ||
+      images[compareIdxB]?.loadPromise ||
+      preferredIndices.includes(compareIdxA) ||
+      preferredIndices.includes(compareIdxB))
+  ) {
+    keep.add(compareIdxA);
+    keep.add(compareIdxB);
+  }
+  loaded.sort((a, b) => a.img.lastAccess - b.img.lastAccess);
+  for (const { img, idx } of loaded) {
+    if (count <= MAX_RESIDENT_IMAGE_DATA && bytes <= residentBudgetBytes) break;
+    if (keep.has(idx) || img.loadPromise) continue;
+    const reloadable = img.route?.hostOnly
+      ? !!(img.loadId && img.route.entryId && (img.preParsedHeader || img.route.gzip || /\.nii$/i.test(img.name)))
+      : !!(img.url || img.directUrl);
+    if (!reloadable) continue;
+    bytes -= img.data!.buffer.byteLength;
+    count--;
+    img.data = null;
+    if (img.state === 'ready') img.state = 'preview';
+    perfMonitor.evictions++;
+  }
   publishPerfMonitor();
 }
 
@@ -1383,67 +1387,40 @@ function tryUploadVolume3D() {
   }
   const { nx, ny, nz } = header;
   const n = nx * ny * nz;
-  const estimatedBytes = n * Math.max(4, volumeData.BYTES_PER_ELEMENT);
-
-  // Skip 3D texture upload if volume exceeds 1GB to prevent GPU OOM
-  const VOLUME_3D_MAX_BYTES = 1 * 1024 * 1024 * 1024; // 1GB
-  const skipVolume3D = estimatedBytes > VOLUME_3D_MAX_BYTES;
-  if (skipVolume3D) {
-    volumeRaycaster?.clearVolume();
-    console.log(
-      `[NiftiSpy] Skipping 3D texture upload: volume size ${(estimatedBytes / (1024 * 1024)).toFixed(0)}MB exceeds 1GB limit`,
-    );
-  }
-
-  // Upload native typed array directly — no CPU-side float32 conversion.
-  // WebGL2 auto-converts integer types to float in the texture (R32F internal).
-  if (sharedVolumeSource !== volumeData) {
-    sharedVolumeBuffer = slicePool ? createSharedVolumeBuffer(volumeData) : null;
-    sharedVolumeSource = sharedVolumeBuffer ? volumeData : null;
-  }
-  if (sharedVolumeBuffer) {
-    broadcastToSliceWorkers({
-      type: 'sharedVolume',
-      buffer: sharedVolumeBuffer,
-      nx,
-      ny,
-      nz,
-      slope: dataSlope,
-      inter: dataInter,
-      datatype: header.datatype,
-    });
-  }
-
-  // Apply scale/intercept before narrowing doubles or high-bit integers in extractSlice.
+  const rayBytes = renderMode === 'volume' ? n * Float32Array.BYTES_PER_ELEMENT : 0;
+  const textureBytes = n * volumeData.BYTES_PER_ELEMENT;
+  // A single native scalar texture covers all three slice planes. For
+  // larger volumes, or when narrowing would lose scaling precision, use
+  // on-demand 2D textures. Keep full frames on the viewer side.
   if (
-    !skipVolume3D &&
     renderBackend === 'webgl3d' &&
     perfProfile.gpuAvailable &&
+    textureBytes <= 512 * 1024 ** 2 &&
+    textureBytes + rayBytes <= 1024 ** 3 &&
     !(volumeData instanceof Float64Array || volumeData instanceof Int32Array || volumeData instanceof Uint32Array)
   ) {
-    const gpuData = toGpuTypedArray(volumeData.subarray(0, n));
-    for (const axis of ['axial', 'coronal', 'sagittal'] as const) {
-      // Eagerly create the renderer BEFORE uploading: tryUploadVolume3D often
-      // runs from applyImageState before the first paint, and glRenderers used
-      // to be populated lazily inside paintSlice/paintSlice3D - so the upload
-      // loop below found no renderers and the 3D texture never reached the
-      // GPU until some later re-upload trigger.
-      const r = getOrCreateRenderer(axis);
-      if (r) {
-        if (!r.isVolume3DReady()) {
-          r.uploadVolume3D(gpuData, nx, ny, nz);
-        }
-      }
-      const wgr = webgpuRenderers[axis];
-      if (wgr && wgr.isReady() && !wgr.hasVolume3D()) {
-        wgr.uploadVolume3D(gpuData, nx, ny, nz);
-      }
+    const renderer = getOrCreateRenderer('axial', false);
+    if (renderer && !renderer.isVolume3DReady())
+      renderer.uploadVolume3D(toGpuTypedArray(volumeData.subarray(0, n)), nx, ny, nz);
+  }
+  if (
+    renderBackend === 'webgpu' &&
+    n * 4 * 3 + rayBytes <= 1024 ** 3 &&
+    !(volumeData instanceof Float64Array || volumeData instanceof Int32Array || volumeData instanceof Uint32Array)
+  ) {
+    for (const device of Object.values(webgpuRenderers)) {
+      if (device?.isReady() && !device.hasVolume3D())
+        device.uploadVolume3D(toGpuTypedArray(volumeData.subarray(0, n)), nx, ny, nz);
     }
+  }
+  if (rayBytes > 1024 ** 3) {
+    volumeRaycaster?.clearVolume();
+    return;
   }
 
   // Lazy-init VolumeRaycaster only when user switches to volume mode
   // Avoids wasting GPU memory + upload time for the common slice-only workflow
-  if (renderMode === 'volume' && !skipVolume3D) {
+  if (renderMode === 'volume') {
     if (!volumeRaycaster) {
       initVolumeRaycaster();
     }
@@ -1467,17 +1444,14 @@ function applyImageState(img: VolumeImage, preserveSlices = false) {
   globalMax = img.max;
   fileName = img.name;
   img.lastAccess = Date.now();
-  // Prefetched slice renders belong to the PREVIOUS image (cache key lacks
-  // image identity) - keep them and the first visited-slice blit would draw
-  // the old image's pixels. Cleared here; window/level and colormap already
-  // invalidate via the key itself.
+  // Release the old working set on image switches.
   sliceRenderCache.clear();
   // Clear old GPU 3D textures so the new volume's data gets uploaded.
   // Without this, isVolume3DReady() stays true from the previous image and
   // tryUploadVolume3D() skips the upload — rendering stale data after a switch.
   {
+    sliceGL?.clearVolume3D();
     for (const axis of ['axial', 'coronal', 'sagittal'] as const) {
-      glRenderers[axis]?.clearVolume3D();
       webgpuRenderers[axis]?.clearVolume3D();
     }
   }
@@ -1510,7 +1484,7 @@ function displayLoadedImage(img: VolumeImage): void {
     sliceIdx.sagittal = Math.floor(h!.nx / 2);
   }
   resetHostSliceState();
-  img.navigation = undefined;
+  img.navigation = img.scanningGrid = undefined;
   applyImageState(img, true);
   hideLowResBadge();
   updateFileInfo();
@@ -1600,25 +1574,42 @@ async function loadVolumeViaWorker(
   });
 }
 
-function scheduleActiveImageLoad(index: number): void {
-  if (activeLoadDebounceTimer) {
-    window.clearTimeout(activeLoadDebounceTimer);
-    activeLoadDebounceTimer = null;
-  }
+let activationStartedAt = 0;
+function scheduleActiveImageLoad(index: number, gridReady = false): void {
+  if (activeLoadDebounceTimer !== null) window.clearTimeout(activeLoadDebounceTimer);
+  const img = images[index];
   scheduledActiveIndex = index;
+  if (!gridReady) activationStartedAt = performance.now();
   publishPerfMonitor();
-  activeLoadDebounceTimer = window.setTimeout(
-    () => {
-      activeLoadDebounceTimer = null;
-      if (scheduledActiveIndex !== index || activeImageIdx !== index) return;
-      void ensureImageData(index, 'active', 'auto').catch((err) => {
-        if (!isAbortError(err)) {
-          console.error('Failed to activate image:', err);
-        }
-      });
-    },
-    isGzip && hostSliceMode && enableLOD && !images[index]?.navigation ? 1400 : ACTIVE_FULL_LOAD_DEBOUNCE_MS,
-  );
+  // Give previews a head start. Overlap expensive scans with the network
+  // on large files. An early grid releases either timer after the debounce.
+  const waitForGrid = isGzip && hostSliceMode && enableLOD && !img?.navigation;
+  const overlap = waitForGrid && currentFileSize >= 64 * 1024 * 1024 && bandwidthEstimator.qualityLevel !== 'low';
+  const deadline = activationStartedAt + (overlap ? 300 : waitForGrid ? 1400 : ACTIVE_FULL_LOAD_DEBOUNCE_MS);
+  const run = () => {
+    if (activeLoadDebounceTimer !== timer) return;
+    window.clearTimeout(timer);
+    activeLoadDebounceTimer = null;
+    if (
+      scheduledActiveIndex !== index ||
+      activeImageIdx !== index ||
+      img !== images[index] ||
+      img?.data ||
+      !shouldAutoloadFullVolume()
+    )
+      return;
+    void ensureImageData(index, 'active', 'auto').catch((err) => {
+      if (!isAbortError(err)) console.error('Failed to activate image:', err);
+    });
+  };
+  const timer = (activeLoadDebounceTimer = window.setTimeout(run, Math.max(0, deadline - performance.now())));
+  // Unfocused, visible Electron windows can clamp even a 1 ms timer to 1 s.
+  const check = () => {
+    if (activeLoadDebounceTimer !== timer) return;
+    if (performance.now() >= deadline) run();
+    else requestAnimationFrame(check);
+  };
+  requestAnimationFrame(check);
 }
 
 // ── Anticipatory preload of the next image ──────────────────────────
@@ -1660,6 +1651,7 @@ function maybeScheduleFullVolume(index: number): void {
 bandwidthEstimator.onQualityChange(() => {
   if (bandwidthEstimator.qualityLevel === 'low') {
     cancelAutoVolumeLoads();
+    cancelInactiveHostTransfers(currentLoadId);
     return;
   }
   if (header && shouldAutoloadFullVolume() && !fullVolumeLoaded) {
@@ -1684,6 +1676,10 @@ function scheduleNextImagePreload(currentIdx: number): void {
     if (!nextImg || nextImg.data || nextImg.loadPromise) return;
     // Warm the TCP/TLS connection so the actual download starts faster
     if (nextImg.route?.hostOnly || nextImg.state === 'loading') return;
+    if (currentIdx !== activeImageIdx || compareMode || !images[currentIdx]?.data) return;
+    const estimate =
+      nextImg.header?.volumeBytes || nextImg.preParsedHeader?.volumeBytes || nextImg.route?.fileSize || 0;
+    if (images[currentIdx].data!.buffer.byteLength + estimate > residentBudgetBytes) return;
     const nextUrl = nextImg.directUrl || nextImg.url;
     injectPreconnectHint(nextUrl);
     void warmupConnection(nextUrl);
@@ -1702,13 +1698,13 @@ async function ensureImageData(
   if (!img.data && img.route?.hostOnly) {
     if (
       reason === 'auto' &&
-      ((!img.route.gzip && !/\.nii$/i.test(img.name)) ||
+      ((!img.preParsedHeader && !img.route.gzip && !/\.nii$/i.test(img.name)) ||
         priority !== 'active' ||
         index !== activeImageIdx ||
         !shouldAutoloadFullVolume())
     )
       return;
-    return requestHostVolume(img);
+    return requestHostVolume(img, reason);
   }
   const loadKey = img.sourceVersion ? img.url + '|' + img.sourceVersion : img.url;
   await reprioritizeVolumeLoad(loadKey, priority);
@@ -1882,7 +1878,7 @@ async function ensureImageData(
       publishPerfMonitor();
       if (reason === 'user' && img.route && img.loadId) {
         img.loadPromise = undefined;
-        return requestHostVolume(img);
+        return requestHostVolume(img, reason);
       }
       throw lastError;
     },
@@ -1954,6 +1950,7 @@ function requestSliceFromHost(
   index: number,
   signal: AbortSignal,
   timeIndex = timeIdx,
+  warm = false,
 ): Promise<HostSliceFrame> {
   const key = hostSliceCacheKey(axis, index, factor, timeIndex);
   let cached = hostSliceCache.get(key);
@@ -1989,7 +1986,14 @@ function requestSliceFromHost(
       reject(makeAbortError());
       return;
     }
-    const requestId = ++hostSliceSeq;
+    // Promote a predicted plane instead of competing with it for the same
+    // file read and SSH bandwidth. Its envelope already carries our key.
+    const prediction = hostPrefetchInflight.get(key);
+    if (prediction) {
+      window.clearTimeout(prediction.timer);
+      hostPrefetchInflight.delete(key);
+    }
+    const requestId = prediction?.requestId ?? ++hostSliceSeq;
     // A gzip coronal/sagittal plane without the host's seekable cache may need
     // a full-stream scan. Do not abandon it after the normal one-RTT budget.
     const timeoutMs = isGzip && axis !== 'axial' ? 120_000 : HOST_SLICE_TIMEOUT_MS;
@@ -2007,9 +2011,15 @@ function requestSliceFromHost(
       cancelHostSliceRequest(requestId);
     };
     const onAbort = () => {
-      // The promise is abandoned, but the host still owns a loopback request
-      // and possibly a gzip index extraction. Tell it to drop that work too.
-      cancelRemote();
+      // Keep up to two cheap, almost-arrived planes per axis available
+      // for reversal. Old canvases never receive their results.
+      if (
+        warm &&
+        hostPrefetchInflight.size < 9 &&
+        [...hostPrefetchInflight.values()].filter((v) => v.axis === axis && v.superseded).length < 2
+      ) {
+        trackHostPrefetch(key, requestId, axis, index, factor, timeIndex, true);
+      } else cancelRemote();
       settle(() => {
         reject(makeAbortError());
       });
@@ -2035,6 +2045,7 @@ function requestSliceFromHost(
       timeIdx: timeIndex,
     });
     signal.addEventListener('abort', onAbort, { once: true });
+    if (prediction) return;
     vscode.postMessage({
       type: 'sliceRequest',
       requestId,
@@ -2052,18 +2063,32 @@ function requestSliceFromHost(
   });
 }
 
-function sendHostSlicePrefetch(axis: Axis, index: number, factor: number): void {
+function trackHostPrefetch(
+  key: string,
+  requestId: number,
+  axis: Axis,
+  index: number,
+  factor: number,
+  time: number,
+  superseded = false,
+): void {
+  const timer = window.setTimeout(
+    () => {
+      if (hostPrefetchInflight.get(key)?.requestId !== requestId) return;
+      hostPrefetchInflight.delete(key);
+      cancelHostSliceRequest(requestId);
+    },
+    superseded ? 1000 : HOST_SLICE_TIMEOUT_MS,
+  );
+  hostPrefetchInflight.set(key, { requestId, axis, index, factor, timeIdx: time, timer, superseded });
+}
+
+function sendHostSlicePrefetch(axis: Axis, index: number, factor: number, time = timeIdx): void {
   if (!hostSliceMode || !hostSliceEntryId) return;
-  const key = hostSliceCacheKey(axis, index, factor);
-  if (hostSliceCache.has(key) || hostPrefetchInflight.has(key)) return;
+  const key = hostSliceCacheKey(axis, index, factor, time);
+  if (hostSliceCache.has(key) || hostPrefetchInflight.has(key) || hostPrefetchInflight.size >= 9) return;
   const requestId = ++hostSliceSeq;
-  const timer = window.setTimeout(() => {
-    // No reply inside the foreground window: drop it from the in-flight set so
-    // a later wheel tick can retry, and ask the host to stop working on it.
-    hostPrefetchInflight.delete(key);
-    cancelHostSliceRequest(requestId);
-  }, HOST_SLICE_TIMEOUT_MS);
-  hostPrefetchInflight.set(key, { requestId, axis, index, factor, timer });
+  trackHostPrefetch(key, requestId, axis, index, factor, time);
   vscode.postMessage({
     type: 'sliceRequest',
     requestId,
@@ -2072,7 +2097,7 @@ function sendHostSlicePrefetch(axis: Axis, index: number, factor: number): void 
     axis,
     index,
     factor,
-    timeIdx,
+    timeIdx: time,
     transport: HOST_SLICE_TRANSPORT,
     supportsGzip: hostSliceGzipSupported,
     managedPrefetch: true,
@@ -2080,69 +2105,83 @@ function sendHostSlicePrefetch(axis: Axis, index: number, factor: number): void 
   });
 }
 
-/**
- * Pull a small direction-aware window ahead of the user. The plan is bounded by
- * measured bandwidth (so a 300 ms RTT link does not queue 8 MB of planes) and
- * is scheduled one frame after the visible plane so it never delays the target.
- */
-function scheduleHostSlicePrefetch(axis: Axis, index: number, factor: number): void {
-  if (!hostSliceMode || !header || hostSliceSlow[axis]) return;
-  // Until a real host response says otherwise, assume a gzip coronal/sagittal
-  // plane may need a full-stream scan. A preview-cache hit must not unlock
-  // prefetch for expensive neighbours it never paid for.
-  if (isGzip && axis !== 'axial' && !hostSliceSlowKnown[axis]) return;
-  const previous = hostPrefetchLastIndex[axis];
-  const previousDirection = hostPrefetchDirection[axis];
-  let direction: 1 | -1 = previousDirection ?? 1;
-  if (previous !== undefined && index !== previous) direction = index > previous ? 1 : -1;
-  hostPrefetchLastIndex[axis] = index;
-  hostPrefetchDirection[axis] = direction;
-
-  // Drop every in-flight prefetch that is no longer ahead of the new position.
-  // This covers both a reversal and a fast jump that overtakes the window.
-  for (const [key, entry] of hostPrefetchInflight) {
-    if (entry.axis !== axis) continue;
-    if ((entry.index - index) * direction > 0) continue;
-    window.clearTimeout(entry.timer);
-    hostPrefetchInflight.delete(key);
-    cancelHostSliceRequest(entry.requestId);
+/** On-demand volumes have no bulk transfer to fill the first wheel step.
+ * Prime immediate neighbours once after the first complete, seekable grid.
+ * Bound the decoded footprint across all views and timepoints together. */
+function primeHostNeighbours(): void {
+  if (
+    !header ||
+    timeIdx !== 0 ||
+    interactiveAxes.size ||
+    !hostSliceMode ||
+    shouldAutoloadFullVolume() ||
+    isVerySlowLink()
+  )
+    return;
+  let budget = 2 * 1024 * 1024;
+  const axes = ['axial', 'coronal', 'sagittal'] as const;
+  for (const step of [1, -1, 0]) {
+    if (step === 0 && (header.nt || 1) < 2) break;
+    for (const axis of axes) {
+      const { width, height, maxIndex } = getAxisGeometry(axis);
+      const bytes = width * height * 4;
+      const index = sliceIdx[axis] + step;
+      if (index < 0 || index > maxIndex || bytes > budget) continue;
+      hostPrefetchLastIndex[axis] = sliceIdx[axis];
+      lastPlaneTime[axis] = timeIdx;
+      sendHostSlicePrefetch(axis, index, 1, step === 0 ? 1 : timeIdx);
+      budget -= bytes;
+    }
   }
+}
 
-  const existing = hostPrefetchTimers.get(axis);
-  if (existing !== undefined) window.clearTimeout(existing);
-  const timer = window.setTimeout(() => {
-    hostPrefetchTimers.delete(axis);
-    if (!hostSliceMode || !header || sliceIdx[axis] !== index) return;
-    const effectiveFactor = Math.max(1, Math.floor(factor) || 1);
-    const geometry = getAxisGeometry(axis);
-    const planeW = Math.max(1, Math.ceil(geometry.width / effectiveFactor));
-    const planeH = Math.max(1, Math.ceil(geometry.height / effectiveFactor));
-    const planeBytes = planeW * planeH * 4;
-    const quality = bandwidthEstimator.qualityLevel;
-    const maxCount = quality === 'low' ? 1 : quality === 'high' ? 4 : 3;
-    // Aim at roughly 150 ms of link time, with a floor that still lets a
-    // single 512² int16 plane through on a slow connection.
-    const byteBudget = Math.max(1536 * 1024, Math.min(6 * 1024 * 1024, (bandwidthEstimator.estimatedBps / 8) * 0.15));
-    // A resident higher-resolution plane is usable for this request (see the
-    // fallback in requestSliceFromHost), so it also satisfies prefetch.
-    const usableFactors = [...new Set([1, 2, 4, effectiveFactor])].filter((f) => f <= effectiveFactor);
-    const resident = (candidate: number) =>
-      usableFactors.some((f) => hostSliceCache.has(hostSliceCacheKey(axis, candidate, f)));
-    const inflight = (candidate: number) =>
-      usableFactors.some((f) => hostPrefetchInflight.has(hostSliceCacheKey(axis, candidate, f)));
-    const plan = planHostPrefetch({
-      index,
-      direction,
-      maxIndex: geometry.maxIndex,
-      maxCount,
-      planeBytes,
-      byteBudget,
-      isCached: resident,
-      isInflight: inflight,
-    });
-    for (const candidate of plan) sendHostSlicePrefetch(axis, candidate, effectiveFactor);
-  }, 24);
-  hostPrefetchTimers.set(axis, timer);
+/** Slide a bounded window ahead of the INPUT, including cache hits. Waiting
+ * for a reply plus a timer meant a fast wheel could outrun every prefetch. */
+function scheduleHostSlicePrefetch(axis: Axis, index: number, temporal: boolean): void {
+  if (!hostSliceMode || !header || hostSliceSlow[axis] || (isGzip && !hostSliceSlowKnown[axis])) return;
+  const previous = temporal ? lastPlaneTime[axis] : hostPrefetchLastIndex[axis];
+  const position = temporal ? timeIdx : index;
+  const direction =
+    previous === undefined || previous === position ? (hostPrefetchDirection[axis] ?? 1) : position > previous ? 1 : -1;
+  hostPrefetchLastIndex[axis] = index;
+  lastPlaneTime[axis] = timeIdx;
+  hostPrefetchDirection[axis] = direction;
+  const geometry = getAxisGeometry(axis);
+  const limit = temporal ? (header.nt || 1) - 1 : geometry.maxIndex;
+  const bytes = geometry.width * geometry.height * 4;
+  // Allow ~100 ms of spatial lookahead at 60 Hz. The three timepoint
+  // views share the same overall budget, including on a fast slider drag.
+  const budget = temporal ? 1024 * 1024 : 3 * 1024 * 1024;
+  const depth = Math.min(
+    temporal ? 3 : 6,
+    Math.floor(budget / bytes),
+    bandwidthEstimator.qualityLevel === 'low' ? 1 : 6,
+  );
+  const jump = previous !== undefined && Math.abs(position - previous) > 2;
+  // A promoted entry was already removed by requestSliceFromHost.
+  for (const [key, pending] of hostPrefetchInflight) {
+    if (pending.axis !== axis || pending.superseded) continue;
+    const sameTrack = temporal ? pending.index === index : pending.timeIdx === timeIdx;
+    const delta = ((temporal ? pending.timeIdx : pending.index) - position) * direction;
+    if (!jump && sameTrack && delta > 0 && delta <= depth) continue;
+    window.clearTimeout(pending.timer);
+    hostPrefetchInflight.delete(key);
+    cancelHostSliceRequest(pending.requestId);
+  }
+  if (jump || depth < 1) return;
+  const key = (n: number) => hostSliceCacheKey(axis, temporal ? index : n, 1, temporal ? n : timeIdx);
+  const targets = planHostPrefetch({
+    index: position,
+    direction,
+    maxIndex: limit,
+    maxCount: depth,
+    maxDistance: depth,
+    planeBytes: bytes,
+    byteBudget: budget,
+    isCached: (n) => hostSliceCache.has(key(n)),
+    isInflight: (n) => hostPrefetchInflight.has(key(n)),
+  });
+  for (const n of targets) sendHostSlicePrefetch(axis, temporal ? index : n, 1, temporal ? n : timeIdx);
 }
 
 async function handleSliceResponse(msg: {
@@ -2166,7 +2205,7 @@ async function handleSliceResponse(msg: {
   slow?: boolean;
 }): Promise<void> {
   const requestId = Number(msg.requestId) || 0;
-  const pending = hostSlicePending.get(requestId);
+  let pending = hostSlicePending.get(requestId);
   const responseEntry = String(msg.entryId || hostSliceEntryId);
   const axis: Axis = msg.axis === 'coronal' || msg.axis === 'sagittal' ? msg.axis : 'axial';
   const index = Math.max(0, Number(msg.index) || 0);
@@ -2182,7 +2221,7 @@ async function handleSliceResponse(msg: {
 
   const dropPrefetch = () => {
     const entry = hostPrefetchInflight.get(responseKey);
-    if (!entry) return;
+    if (!entry || entry.requestId !== requestId) return;
     window.clearTimeout(entry.timer);
     hostPrefetchInflight.delete(responseKey);
   };
@@ -2200,7 +2239,10 @@ async function handleSliceResponse(msg: {
   let payload: HostSlicePayload;
   try {
     payload = await decodeHostSliceMessage(msg);
+    // A prefetch may have become foreground while decompressing.
+    pending = hostSlicePending.get(requestId);
   } catch (err) {
+    pending = hostSlicePending.get(requestId);
     if (pending) {
       hostSlicePending.delete(requestId);
       pending.cleanup();
@@ -2269,6 +2311,7 @@ function resetHostSlicePending(): void {
 
 /** Drop every client-side relay artefact when a new image/transport starts. */
 function resetHostSliceState(): void {
+  navigationCache.clear();
   for (const controller of sliceAbortControllers.values()) controller.abort();
   sliceAbortControllers.clear();
   interactiveAxes.clear();
@@ -2276,8 +2319,6 @@ function resetHostSliceState(): void {
     window.clearTimeout(sliceQualityTimers[axis]);
     delete sliceQualityTimers[axis];
   }
-  for (const [, timer] of hostPrefetchTimers) window.clearTimeout(timer);
-  hostPrefetchTimers.clear();
   for (const [key, entry] of hostPrefetchInflight) {
     window.clearTimeout(entry.timer);
     cancelHostSliceRequest(entry.requestId);
@@ -2286,6 +2327,8 @@ function resetHostSliceState(): void {
   hostSliceCache.clear();
   for (const axis of ['axial', 'coronal', 'sagittal'] as Axis[]) {
     delete hostPrefetchLastIndex[axis];
+    delete lastPlaneTime[axis];
+    delete missStartedAt[axis];
     delete hostPrefetchDirection[axis];
     delete hostSliceSlow[axis];
     delete hostSliceSlowKnown[axis];
@@ -2329,7 +2372,7 @@ function seedHostSliceCacheFromPreview(msg: PreviewData, opts?: { axialOnly?: bo
   }
 }
 
-async function requestSliceFrame(axis: Axis, factor = 1): Promise<boolean> {
+async function requestSliceFrame(axis: Axis, factor = 1, warm = false): Promise<boolean> {
   if (!header) return false;
   const source = currentLoadId;
   // Abort any previous slice request for this axis
@@ -2345,7 +2388,7 @@ async function requestSliceFrame(axis: Axis, factor = 1): Promise<boolean> {
   const requestStartedAt = performance.now();
   try {
     const response = hostSliceMode
-      ? await requestSliceFromHost(axis, factor, requestedIndex, signal, requestedTimeIdx)
+      ? await requestSliceFromHost(axis, factor, requestedIndex, signal, requestedTimeIdx, warm)
       : await (
           await getSlicePool()
         ).dispatch<{
@@ -2401,14 +2444,13 @@ async function requestSliceFrame(axis: Axis, factor = 1): Promise<boolean> {
         const bytes =
           response.wireBytes ?? (response.width || geometry.width) * (response.height || geometry.height) * 4;
         // A whole-stream gzip scan measures disk/CPU time, not link quality.
-        if (!response.slow) bandwidthEstimator.addSample(bytes, Math.max(1, performance.now() - requestStartedAt));
+        // Tiny, compressible planes primarily measure latency. Treating their
+        // transfer rate as bandwidth cancels healthy background downloads.
+        if (!response.slow && bytes >= 64 * 1024)
+          bandwidthEstimator.addSample(bytes, Math.max(1, performance.now() - requestStartedAt));
         hostSliceSlow[axis] = !!response.slow;
         hostSliceSlowKnown[axis] = true;
       }
-      // Never prefetch a plane the host can only produce by scanning the whole
-      // gzip stream: that would turn one wheel tick into several full scans.
-      const unknownSlow = isGzip && axis !== 'axial' && !hostSliceSlowKnown[axis];
-      if (!unknownSlow && !hostSliceSlow[axis]) scheduleHostSlicePrefetch(axis, response.index, factor);
     }
     return true;
   } catch (err) {
@@ -2473,7 +2515,7 @@ function scheduleExactSlice(axis: Axis, delay: number, draw: () => void): void {
   requestAnimationFrame(check);
 }
 
-async function refreshSlices(axes: Axis[], interactive = false) {
+async function refreshSlices(axes: Axis[], interactive = false, temporal = false) {
   if (!header || volumeHasTimepoint(timeIdx)) return;
   const factor = interactive ? getActiveDownsample() : 1;
   const loadId = currentLoadId;
@@ -2488,10 +2530,10 @@ async function refreshSlices(axes: Axis[], interactive = false) {
       const current = () => currentLoadId === loadId && t === timeIdx && idx === sliceIdx[axis] && !volumeData;
       updateSliceInfo(axis);
       if (crosshairVisible) updateCoordInfoFromCenter();
-      const draw = async (quality: number) => {
+      const draw = async (quality: number, warm = false) => {
         if (!current()) return false;
         try {
-          if (!(await requestSliceFrame(axis, quality)) || !current()) return false;
+          if (!(await requestSliceFrame(axis, quality, warm)) || !current()) return false;
           sliceFailureCounts[axis] = 0;
           updateSingleView(axis);
           return true;
@@ -2500,32 +2542,58 @@ async function refreshSlices(axes: Axis[], interactive = false) {
           return false;
         }
       };
-      if (interactive && hostSliceMode && isGzip) {
+      if (interactive && hostSliceMode) {
         const cached = hostSliceCache.get(hostSliceCacheKey(axis, idx, 1, t));
-        const nav = images[activeImageIdx]?.navigation;
-        const frame = !cached && nav ? navigationSlice(nav, axis, idx, t) : undefined;
-        if (cached || frame) {
+        if (cached) {
           sliceAbortControllers.get(axis)?.abort();
-          if (cached) setCurrentSlice(axis, cached.data, cached.width, cached.height, 1);
-          else if (frame) currentSlices[axis] = frame;
+          delete missStartedAt[axis];
+          setCurrentSlice(axis, cached.data, cached.width, cached.height, 1);
           scheduleSingleViewRender(axis);
-          if (!cached) scheduleExactSlice(axis, 75, () => void draw(1));
+          scheduleHostSlicePrefetch(axis, idx, temporal);
           return;
         }
-        // No grid yet, LOD disabled or t>0. Never postpone *all* drawing
-        // until input stops. Ask for the actual plane without a double scan.
-        if (axis !== 'axial') {
-          await draw(1);
+        const img = images[activeImageIdx];
+        const nav = img?.navigation ?? img?.scanningGrid;
+        const preview = () => {
+          if (!current() || !nav) return;
+          const shown = currentSlices[axis];
+          if (shown?.index === idx && shown.time === t && shown.factor === 1) return;
+          const frame = navigationSlice(nav, axis, idx, t);
+          if (frame) {
+            currentSlices[axis] = frame;
+            scheduleSingleViewRender(axis);
+          }
+        };
+        // Whole-stream reads are the exception: coalesce them until idle.
+        const slow = isGzip && axis !== 'axial' && (!hostSliceSlowKnown[axis] || hostSliceSlow[axis]);
+        if (slow && nav && (nav.time ?? 0) === t) {
+          sliceAbortControllers.get(axis)?.abort();
+          preview();
+          scheduleExactSlice(axis, 75, () => void draw(1));
           return;
         }
+        // Race the exact request against a short visual grace period. On
+        // a fast link no lower-resolution frame ever reaches the canvas.
+        const elapsed = performance.now() - (missStartedAt[axis] ??= started);
+        if (nav) {
+          const grace = hostPrefetchInflight.has(hostSliceCacheKey(axis, idx, 1, t)) ? 65 : 45;
+          if (elapsed >= grace) preview();
+          else scheduleExactSlice(axis, grace - elapsed, preview);
+        }
+        const dims = getAxisGeometry(axis);
+        const result = draw(1, !slow && dims.width * dims.height * 4 <= 1024 * 1024);
+        if (!slow) scheduleHostSlicePrefetch(axis, idx, temporal);
+        if (await result) {
+          delete missStartedAt[axis];
+          window.clearTimeout(sliceQualityTimers[axis]);
+          delete sliceQualityTimers[axis];
+        }
+        return;
       }
       // Only the winning coarse response owns a follow-up. A cancelled request
       // must not re-arm a timer that cancels the new full-quality request.
       if ((await draw(factor)) && factor > 1 && current()) {
-        sliceQualityTimers[axis] = window.setTimeout(() => {
-          delete sliceQualityTimers[axis];
-          void draw(1);
-        }, 120);
+        scheduleExactSlice(axis, 120, () => void draw(1));
       }
     }),
   );
@@ -2536,338 +2604,14 @@ async function refreshSlices(axes: Axis[], interactive = false) {
   }
 }
 
-function extractSlice(axis: 'axial' | 'coronal' | 'sagittal', idx: number): Float32Array {
+function extractSlice(axis: Axis, idx: number): Float32Array {
   if (!header || !volumeData) return new Float32Array(0);
-  const { nx, ny, nz } = header;
-  const src = volumeData;
-  const s = dataSlope;
-  const intercept = dataInter;
-  const needScale = s !== 1 || intercept !== 0;
-  const frame = nx * ny * nz;
-  const tBase = Math.max(0, timeIdx) * frame;
-  if (src.length < tBase + frame) return new Float32Array(0);
-
-  if (axis === 'axial') {
-    const slice = float32Pool.acquire(nx * ny);
-    const base = tBase + idx * ny * nx;
-    if (needScale) {
-      for (let i = 0; i < nx * ny; i++) slice[i] = src[base + i] * s + intercept;
-    } else {
-      for (let i = 0; i < nx * ny; i++) slice[i] = src[base + i];
-    }
-    return slice;
-  } else if (axis === 'coronal') {
-    const slice = float32Pool.acquire(nx * nz);
-    for (let z = 0; z < nz; z++) {
-      const base = tBase + z * ny * nx + idx * nx;
-      if (needScale) {
-        for (let x = 0; x < nx; x++) slice[z * nx + x] = src[base + x] * s + intercept;
-      } else {
-        for (let x = 0; x < nx; x++) slice[z * nx + x] = src[base + x];
-      }
-    }
-    return slice;
-  } else {
-    const slice = float32Pool.acquire(ny * nz);
-    for (let z = 0; z < nz; z++) {
-      const base = tBase + z * ny * nx;
-      if (needScale) {
-        for (let y = 0; y < ny; y++) slice[z * ny + y] = src[base + y * nx + idx] * s + intercept;
-      } else {
-        for (let y = 0; y < ny; y++) slice[z * ny + y] = src[base + y * nx + idx];
-      }
-    }
-    return slice;
-  }
+  return sliceRenderCache.read(volumeData, header, axis, idx, timeIdx, dataSlope, dataInter);
 }
 
-const sliceImageDataCache: Record<string, ImageData> = {};
-
-function pruneSliceCache(): void {
-  if (sliceRenderCache.size <= MAX_SLICE_CACHE) return;
-  const entries = [...sliceRenderCache.entries()].sort((a, b) => a[1].timestamp - b[1].timestamp);
-  const toRemove = entries.slice(0, entries.length - MAX_SLICE_CACHE);
-  for (const [key] of toRemove) {
-    sliceRenderCache.delete(key);
-  }
-}
-
-function getCachedSliceRender(axis: string, idx: number): HTMLCanvasElement | null {
-  const key = `${timeIdx}:${axis}:${idx}:${colormap}:${windowWidth}:${windowLevel}`;
-  const cached = sliceRenderCache.get(key);
-  if (cached) {
-    cached.timestamp = Date.now();
-    return cached.canvas;
-  }
-  return null;
-}
-
-function setCachedSliceRender(axis: string, idx: number, canvas: HTMLCanvasElement): void {
-  const key = `${timeIdx}:${axis}:${idx}:${colormap}:${windowWidth}:${windowLevel}`;
-  sliceRenderCache.set(key, { canvas, timestamp: Date.now() });
-  pruneSliceCache();
-}
-
-// ── Prefetch Priority Queue ──────────────────────────────────────────
-type PrefetchPriority = 'high' | 'medium' | 'low';
-
-interface PrefetchJob {
-  axis: string;
-  sliceIdx: number;
-  priority: PrefetchPriority;
-  priorityValue: number; // numeric for sorting: high=3, medium=2, low=1
-  cancelled: boolean;
-}
-
-class PrefetchPriorityQueue {
-  private queue: PrefetchJob[] = [];
-  private activeCount = 0;
-  private maxActive = 1;
-
-  enqueue(job: PrefetchJob): void {
-    // Each scroll replaces the preceding prediction. Do not let old
-    // requests queue up when rendering takes longer than an input interval.
-    if (this.queue.some((j) => !j.cancelled && j.axis === job.axis && j.sliceIdx === job.sliceIdx)) return;
-    this.queue.push(job);
-    this.queue.sort((a, b) => b.priorityValue - a.priorityValue);
-    if (this.queue.length > 8) this.queue.length = 8;
-    this.processNext();
-  }
-
-  cancelByAxisAndDirection(axis: string, behindStart: number, behindEnd: number): void {
-    for (const job of this.queue) {
-      if (job.axis === axis && job.sliceIdx >= behindStart && job.sliceIdx <= behindEnd) {
-        job.cancelled = true;
-      }
-    }
-  }
-
-  promoteHighPriority(axis: string, slices: number[]): void {
-    for (const job of this.queue) {
-      if (job.axis === axis && slices.includes(job.sliceIdx) && job.priority !== 'high') {
-        job.priority = 'high';
-        job.priorityValue = 3;
-      }
-    }
-    this.queue.sort((a, b) => b.priorityValue - a.priorityValue);
-  }
-
-  clear(): void {
-    for (const job of this.queue) job.cancelled = true;
-    this.queue.length = 0;
-  }
-
-  private processNext(): void {
-    while (this.queue.length > 0 && this.activeCount < this.maxActive) {
-      const job = this.queue.shift()!;
-      if (job.cancelled) continue;
-      this.activeCount++;
-      this.executeJob(job).finally(() => {
-        this.activeCount--;
-        this.processNext();
-      });
-    }
-  }
-
-  private async executeJob(job: PrefetchJob): Promise<void> {
-    if (job.cancelled || !header || !volumeData) return;
-    const cacheKey = `${timeIdx}:${job.axis}:${job.sliceIdx}:${colormap}:${windowWidth}:${windowLevel}`;
-    if (sliceRenderCache.has(cacheKey)) {
-      prefetchStats.recordHit();
-      return;
-    }
-    const source = volumeData,
-      t = timeIdx;
-    await new Promise<void>((resolve) => {
-      requestIdleCallback((idle) => {
-        if (
-          job.cancelled ||
-          !header ||
-          !volumeData ||
-          source !== volumeData ||
-          t !== timeIdx ||
-          idle.timeRemaining() < 4 ||
-          sliceRenderCache.has(cacheKey)
-        ) {
-          resolve();
-          return;
-        }
-        const { nx, ny, nz } = header;
-        const slice = extractSlice(job.axis as 'axial' | 'coronal' | 'sagittal', job.sliceIdx);
-        let w: number, h: number;
-        if (job.axis === 'axial') {
-          w = nx;
-          h = ny;
-        } else if (job.axis === 'coronal') {
-          w = nx;
-          h = nz;
-        } else {
-          w = ny;
-          h = nz;
-        }
-
-        const tc = document.createElement('canvas');
-        tc.width = w;
-        tc.height = h;
-        const tctx = tc.getContext('2d')!;
-        const imgData = tctx.createImageData(w, h);
-        colorizeSlice(slice, imgData.data);
-        tctx.putImageData(imgData, 0, 0);
-        setCachedSliceRender(job.axis, job.sliceIdx, tc);
-        float32Pool.release(slice);
-        resolve();
-      });
-    });
-  }
-}
-
-// ── Prefetch Statistics ──────────────────────────────────────────────
-const prefetchStats = {
-  hits: 0,
-  misses: 0,
-  waste: 0,
-  _prefetchedSlices: new Set<string>(),
-
-  recordPrefetch(axis: string, idx: number): void {
-    this._prefetchedSlices.add(`${axis}:${idx}`);
-  },
-
-  recordHit(): void {
-    this.hits++;
-  },
-
-  recordMiss(axis: string, idx: number): void {
-    const key = `${axis}:${idx}`;
-    if (!this._prefetchedSlices.has(key)) {
-      this.misses++;
-    }
-  },
-
-  recordWaste(axis: string, idx: number): void {
-    const key = `${axis}:${idx}`;
-    if (this._prefetchedSlices.has(key)) {
-      this.waste++;
-      this._prefetchedSlices.delete(key);
-    }
-  },
-
-  reset(): void {
-    this.hits = 0;
-    this.misses = 0;
-    this.waste = 0;
-    this._prefetchedSlices.clear();
-  },
-
-  getStats() {
-    return { hits: this.hits, misses: this.misses, waste: this.waste };
-  },
-};
-
-// ── Predictive Prefetcher ────────────────────────────────────────────
-class PredictivePrefetcher {
-  private lastSlice: Record<string, number> = {};
-  private lastTime: Record<string, number> = {};
-  private velocity: Record<string, number> = {}; // slices per 100ms (EMA)
-  private priorityQueue = new PrefetchPriorityQueue();
-
-  onSliceChange(axis: string, sliceIndex: number): number {
-    const now = performance.now();
-    const prevSlice = this.lastSlice[axis] ?? sliceIndex;
-    const prevTime = this.lastTime[axis] ?? now;
-    const dt = now - prevTime; // ms
-
-    if (dt > 0 && prevTime > 0) {
-      // velocity in slices per 100ms
-      const instantVelocity = (sliceIndex - prevSlice) / (dt / 100);
-      // EMA: α = 0.3
-      this.velocity[axis] = (this.velocity[axis] || 0) * 0.7 + instantVelocity * 0.3;
-    }
-
-    this.lastSlice[axis] = sliceIndex;
-    this.lastTime[axis] = now;
-
-    // Record miss if this slice wasn't prefetched
-    const cacheKey = `${timeIdx}:${axis}:${sliceIndex}:${colormap}:${windowWidth}:${windowLevel}`;
-    if (!sliceRenderCache.has(cacheKey)) {
-      prefetchStats.recordMiss(axis, sliceIndex);
-    } else {
-      prefetchStats.recordHit();
-    }
-
-    // Cancel prefetches behind the scroll direction
-    const direction = this.getDirection(axis);
-    const behindStart = direction > 0 ? 0 : sliceIndex + 1;
-    const behindEnd =
-      direction > 0
-        ? sliceIndex - 1
-        : axis === 'axial'
-          ? (header?.nz ?? 0) - 1
-          : axis === 'coronal'
-            ? (header?.ny ?? 0) - 1
-            : (header?.nx ?? 0) - 1;
-    if (behindEnd >= behindStart) {
-      this.priorityQueue.cancelByAxisAndDirection(axis, behindStart, behindEnd);
-    }
-
-    return this.getPrefetchRange(axis);
-  }
-
-  getPrefetchRange(axis: string): number {
-    const v = Math.abs(this.velocity[axis] || 0); // slices/100ms
-    // Spend less idle time predicting while the wheel is moving rapidly.
-    return v > 3 ? 1 : v >= 1 ? 2 : 3;
-  }
-
-  getDirection(axis: string): 1 | -1 {
-    return (this.velocity[axis] || 0) >= 0 ? 1 : -1;
-  }
-
-  getQueue(): PrefetchPriorityQueue {
-    return this.priorityQueue;
-  }
-}
-
-const prefetcher = new PredictivePrefetcher();
-
-function preloadSlices(axis: 'axial' | 'coronal' | 'sagittal', currentIdx: number): void {
-  // No prefetch needed for 3D texture mode (GPU already has all data)
-  if (renderBackend === 'webgl3d' || renderBackend === 'webgpu') return;
-  if (!header || !volumeData) return;
-  const max = axis === 'axial' ? header.nz : axis === 'coronal' ? header.ny : header.nx;
-  const prefetchRange = prefetcher.onSliceChange(axis, currentIdx);
-  const direction = prefetcher.getDirection(axis);
-  const queue = prefetcher.getQueue();
-
-  // The two nearest planes have priority.
-  for (let d = 1; d <= prefetchRange; d++) {
-    const idx = currentIdx + d * direction;
-    if (idx < 0 || idx >= max) continue;
-    const cacheKey = `${timeIdx}:${axis}:${idx}:${colormap}:${windowWidth}:${windowLevel}`;
-    if (sliceRenderCache.has(cacheKey)) continue;
-
-    prefetchStats.recordPrefetch(axis, idx);
-
-    const priority = d <= 2 ? 'high' : 'medium';
-    const priorityValue = d <= 2 ? 3 : 2;
-
-    queue.enqueue({ axis, sliceIdx: idx, priority, priorityValue, cancelled: false });
-  }
-
-  // Also prefetch a small range behind (1-2 slices) at low priority
-  for (let d = 1; d <= 2; d++) {
-    const idx = currentIdx - d * direction;
-    if (idx < 0 || idx >= max) continue;
-    const cacheKey = `${timeIdx}:${axis}:${idx}:${colormap}:${windowWidth}:${windowLevel}`;
-    if (sliceRenderCache.has(cacheKey)) continue;
-
-    prefetchStats.recordPrefetch(axis, idx);
-    queue.enqueue({ axis, sliceIdx: idx, priority: 'low', priorityValue: 1, cancelled: false });
-  }
-}
-
-function getOrCreateRenderer(axis: Axis): WebGLRenderer | null {
+function getOrCreateRenderer(axis: Axis, restore = true): WebGLRenderer | null {
   if (viewerConfig.renderBackend !== 'webgl' || !perfProfile.gpuAvailable) return null;
-  const existing = glRenderers[axis];
+  const existing = sliceGL;
   if (existing?.isReady()) return existing;
   // Replace a dead renderer (e.g. after webglcontextlost destroyed it).
   const renderer = new WebGLRenderer({
@@ -2875,12 +2619,13 @@ function getOrCreateRenderer(axis: Axis): WebGLRenderer | null {
     colormaps: COLORMAPS,
   });
   if (!renderer.init(canvases[axis])) return null;
-  glRenderers[axis] = renderer;
+  sliceGL = renderer;
   // A fresh renderer has an empty 3D texture; re-upload in the background so
   // the zero-CPU uniform-only slice path comes back after context loss.
-  if (volumeData && header) {
+  if (restore && volumeData && header && renderBackend === 'webgl3d') {
+    const source = volumeData;
     queueMicrotask(() => {
-      tryUploadVolume3D();
+      if (source === volumeData && sliceGL === renderer && !renderer.isVolume3DReady()) tryUploadVolume3D();
     });
   }
   return renderer;
@@ -2903,11 +2648,7 @@ async function getOrCreateWebGPURenderer(axis: Axis): Promise<WebGPURenderer | n
   // A fresh renderer has an empty 3D texture (init is async and usually
   // completes long after tryUploadVolume3D ran); re-upload in the background
   // so the WebGPU slice path actually becomes active.
-  if (volumeData && header) {
-    queueMicrotask(() => {
-      tryUploadVolume3D();
-    });
-  }
+  if (volumeData && header && renderBackend === 'webgpu') queueMicrotask(tryUploadVolume3D);
   return renderer;
 }
 
@@ -2926,8 +2667,8 @@ function renderVolume3D(): void {
   if (!canvas) return;
   const dpr = window.devicePixelRatio || 1;
   const container = canvas.parentElement!;
-  canvas.width = container.clientWidth * dpr;
-  canvas.height = container.clientHeight * dpr;
+  if (!container.clientWidth || !container.clientHeight) return;
+  fitCanvas(canvas, container.clientWidth, container.clientHeight, dpr);
 
   const aspect = canvas.width / canvas.height;
   const fov = Math.PI / 4;
@@ -3050,15 +2791,7 @@ function paintSlice3D(axis: string, w: number, h: number, pixelW: number, pixelH
   cw = Math.floor(cw * zoom);
   ch = Math.floor(ch * zoom);
 
-  const newW3d = dw * dpr;
-  const newH3d = dh * dpr;
-  if (canvas.width !== newW3d || canvas.height !== newH3d) {
-    canvas.style.width = dw + 'px';
-    canvas.style.height = dh + 'px';
-    canvas.width = newW3d;
-    canvas.height = newH3d;
-  }
-
+  fitCanvas(canvas, dw, dh, dpr);
   const dst = { x: ((dw - cw) / 2 + panX) * dpr, y: ((dh - ch) / 2 + panY) * dpr, w: cw * dpr, h: ch * dpr };
   const renderer = getOrCreateRenderer(axis as Axis);
   const flips = viewFlips[axis] || { flipX: false, flipY: false };
@@ -3130,52 +2863,6 @@ function paintSlice3D(axis: string, w: number, h: number, pixelW: number, pixelH
   );
 }
 
-function colorizeSlice(data: Float32Array, pixels: Uint8ClampedArray): void {
-  const cmapFn = COLORMAPS[colormap] || COLORMAPS.gray;
-  const lo = windowLevel - windowWidth * 0.5;
-  const range = windowWidth || 1;
-  const dataRange = globalMax - globalMin || 1;
-  const n = data.length;
-
-  // Normalize + colormap: merge into single pass to avoid double iteration
-  const wasm = getWasmBindings();
-  if (cmapFn === COLORMAPS.gray) {
-    // Avoid allocating an RGB tuple per pixel in the default grayscale view.
-    const normalized = wasm?.applyWindowLevel(data, lo, range, globalMin, globalMax);
-    for (let i = 0; i < n; i++) {
-      const g = normalized
-        ? normalized[i]
-        : Math.round(Math.max(0, Math.min(1, ((data[i] - globalMin) / dataRange - lo) / range)) * 255);
-      const k = i * 4;
-      pixels[k] = pixels[k + 1] = pixels[k + 2] = g;
-      pixels[k + 3] = 255;
-    }
-  } else if (wasm) {
-    const normalized = wasm.applyWindowLevel(data, lo, range, globalMin, globalMax);
-    for (let i = 0; i < n; i++) {
-      const t = normalized[i] / 255;
-      const [r, g, b] = cmapFn(t);
-      const idx = i * 4;
-      pixels[idx] = r;
-      pixels[idx + 1] = g;
-      pixels[idx + 2] = b;
-      pixels[idx + 3] = 255;
-    }
-  } else {
-    // Single-pass: normalize + colormap in one loop
-    for (let i = 0; i < n; i++) {
-      const norm = (data[i] - globalMin) / dataRange;
-      const t = Math.round(Math.max(0, Math.min(1, (norm - lo) / range)) * 255) / 255;
-      const [r, g, b] = cmapFn(t);
-      const idx = i * 4;
-      pixels[idx] = r;
-      pixels[idx + 1] = g;
-      pixels[idx + 2] = b;
-      pixels[idx + 3] = 255;
-    }
-  }
-}
-
 function paintSlice(axis: string, data: Float32Array, w: number, h: number, pixelW: number, pixelH: number) {
   fpsCounter.recordFrame();
 
@@ -3211,25 +2898,11 @@ function paintSlice(axis: string, data: Float32Array, w: number, h: number, pixe
   cw = Math.floor(cw * zoom);
   ch = Math.floor(ch * zoom);
 
-  // Only update canvas dimensions when they actually change — setting
-  // canvas.width/height clears the canvas and resets all state, which
-  // is expensive on every frame during scrolling/WL adjustment.
-  const newW = dw * dpr;
-  const newH = dh * dpr;
-  // CSS size MUST be synced every frame (the SBS painter already does this
-  // unconditionally). Gating it on a buffer-size change left stale CSS
-  // dimensions in place whenever the drawing buffer happened to be unchanged
-  // while the layout had moved on — the painted image then appeared shifted
-  // outside the container.
-  canvas.style.width = dw + 'px';
-  canvas.style.height = dh + 'px';
-  if (canvas.width !== newW || canvas.height !== newH) {
-    canvas.width = newW;
-    canvas.height = newH;
-  }
-
+  fitCanvas(canvas, dw, dh, dpr);
   const dst = { x: ((dw - cw) / 2 + panX) * dpr, y: ((dh - ch) / 2 + panY) * dpr, w: cw * dpr, h: ch * dpr };
-  const renderer = getOrCreateRenderer(axis as Axis);
+  const frame = !volumeData ? currentSlices[axis as Axis] : null;
+  const scannedRows = frame?.data === data ? frame.scannedRows : undefined;
+  const renderer = scannedRows ? null : getOrCreateRenderer(axis as Axis);
   const flips = viewFlips[axis] || { flipX: false, flipY: false };
 
   if (renderBackend === 'webgpu' && !webgpuChecked) {
@@ -3330,58 +3003,19 @@ function paintSlice(axis: string, data: Float32Array, w: number, h: number, pixe
     return;
   }
 
-  // ── Prefetch render-cache hit: skip the per-pixel normalize+colormap pass ──
-  // The prefetcher (requestIdleCallback) pre-renders neighboring slices into
-  // sliceRenderCache; until now that cache was write-only - scrolling back to
-  // a visited slice still paid the full CPU cost. Key includes colormap and
-  // window/level; the cache is cleared on image switch (applyImageState).
-  // Guard on volumeData: the cache is only populated in full-resolution mode
-  // (prefetch jobs require volumeData), and dims must match the current slice.
-  if (volumeData) {
-    const cachedCanvas = getCachedSliceRender(axis, sliceIdx[axis as Axis]);
-    if (cachedCanvas && cachedCanvas.width === w && cachedCanvas.height === h) {
-      const ctx = canvas.getContext('2d')!;
-      ctx.imageSmoothingEnabled = false;
-      ctx.fillStyle = '#000';
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-      const imgLeft = (dw - cw) / 2 + panX;
-      const imgTop = (dh - ch) / 2 + panY;
-      const finalScaleX = flips.flipX ? (-cw * dpr) / w : (cw * dpr) / w;
-      const finalScaleY = flips.flipY ? (ch * dpr) / h : (-ch * dpr) / h;
-      const finalOffsetX = flips.flipX ? (imgLeft + cw) * dpr : imgLeft * dpr;
-      const finalOffsetY = flips.flipY ? imgTop * dpr : (imgTop + ch) * dpr;
-
-      ctx.save();
-      ctx.translate(finalOffsetX, finalOffsetY);
-      ctx.scale(finalScaleX, finalScaleY);
-      ctx.drawImage(cachedCanvas, 0, 0);
-      ctx.restore();
-
-      updateDirectionLabels(axis);
-      updateCrosshair(axis, w, h, zoom, panX, panY, cw, ch);
-      updateScaleBar(axis, pixelW, pixelH, zoom, cw);
-      updateMinimap(axis, w, h, zoom, panX, panY, cw, ch, data);
-      return;
-    }
-  }
-
   const ctx = canvas.getContext('2d')!;
   ctx.imageSmoothingEnabled = false;
-
-  const cacheKey = axis;
-  let imgData = sliceImageDataCache[cacheKey];
-  if (!imgData || imgData.width !== w || imgData.height !== h) {
-    imgData = ctx.createImageData(w, h);
-    sliceImageDataCache[cacheKey] = imgData;
-  }
-  colorizeSlice(data, imgData.data);
-  if (!offscreenCanvas2D) offscreenCanvas2D = document.createElement('canvas');
-  if (offscreenCanvas2D.width !== w) offscreenCanvas2D.width = w;
-  if (offscreenCanvas2D.height !== h) offscreenCanvas2D.height = h;
-  const tctx = offscreenCanvas2D.getContext('2d')!;
-  tctx.putImageData(imgData, 0, 0);
-
+  const raster = slicePainter.draw(
+    axis,
+    data,
+    w,
+    h,
+    colormap,
+    windowLevel - windowWidth * 0.5,
+    windowWidth,
+    globalMin,
+    globalMax,
+  );
   ctx.fillStyle = '#000';
   ctx.fillRect(0, 0, canvas.width, canvas.height);
 
@@ -3395,7 +3029,13 @@ function paintSlice(axis: string, data: Float32Array, w: number, h: number, pixe
   ctx.save();
   ctx.translate(finalOffsetX, finalOffsetY);
   ctx.scale(finalScaleX, finalScaleY);
-  ctx.drawImage(offscreenCanvas2D, 0, 0);
+  ctx.drawImage(raster, 0, 0);
+  if (scannedRows) {
+    // Mask unvisited rows in storage coordinates so mirroring, zoom and
+    // palette changes cannot make unknown values look like measured tissue.
+    ctx.fillStyle = '#252932';
+    ctx.fillRect(0, scannedRows, w, h - scannedRows);
+  }
   ctx.restore();
 
   updateDirectionLabels(axis);
@@ -3606,10 +3246,11 @@ function updateCrosshairPosition(axis: 'axial' | 'coronal' | 'sagittal') {
 }
 
 /** Update crosshair positions in all three orthogonal views. */
-function updateAllCrosshairs() {
-  updateCrosshairPosition('axial');
-  updateCrosshairPosition('coronal');
-  updateCrosshairPosition('sagittal');
+function updateAllCrosshairs(painted?: Axis) {
+  if (!crosshairVisible || (compareMode && compareLayout === 'sideBySide')) return;
+  for (const a of ['axial', 'coronal', 'sagittal'] as const) {
+    if (a !== painted && (!maximizedView || maximizedView === a)) updateCrosshairPosition(a);
+  }
 }
 
 function updateScaleBar(axis: string, pixelW: number, pixelH: number, zoom: number, cw: number) {
@@ -3632,7 +3273,8 @@ function updateScaleBar(axis: string, pixelW: number, pixelH: number, zoom: numb
   scaleBar.style.width = barPixels + 'px';
   const label = scaleBar.querySelector('span');
   if (label) {
-    label.textContent = `${barMm} ${spatialLabel(header, fileName)}`;
+    const text = `${barMm} ${spatialLabel(header, fileName)}`;
+    if (label.textContent !== text) label.textContent = text;
   }
 }
 
@@ -3654,7 +3296,7 @@ function updateMinimap(
   const rect = minimap?.querySelector('.minimap-rect') as HTMLDivElement;
   if (!minimap || !rect) return;
 
-  if (zoom <= 1.1) {
+  if (zoom <= 1.1 || (!volumeData && currentSlices[axis as Axis]?.scannedRows)) {
     minimap.classList.add('hidden');
     return;
   }
@@ -3664,45 +3306,24 @@ function updateMinimap(
   const mh = minimap.clientHeight;
 
   if (minimapCanvas && header) {
-    // Reuse existing slice data if provided (avoids redundant extractSlice call)
-    const sliceData =
-      existingSliceData ||
-      extractSlice(axis as 'axial' | 'coronal' | 'sagittal', sliceIdx[axis as keyof typeof sliceIdx]);
-    const shouldRelease = !existingSliceData && sliceData; // only release if we extracted it ourselves
-    if (sliceData && sliceData.length > 0) {
-      const mctx = minimapCanvas.getContext('2d');
-      if (mctx) {
-        minimapCanvas.width = mw;
-        minimapCanvas.height = mh;
-
-        const imgData = mctx.createImageData(mw, mh);
-        const pixels = imgData.data;
-        const cmapFn = COLORMAPS[colormap] || COLORMAPS.gray;
-        const lo = windowLevel - windowWidth * 0.5;
-        const hi = windowLevel + windowWidth * 0.5;
-        const range = hi - lo || 1;
-        const dataRange = globalMax - globalMin || 1;
-
-        const mflips = viewFlips[axis] || { flipX: false, flipY: false };
-        for (let my = 0; my < mh; my++) {
-          for (let mx = 0; mx < mw; mx++) {
-            const sx = mflips.flipX ? w - 1 - Math.floor((mx / mw) * w) : Math.floor((mx / mw) * w);
-            const sy = mflips.flipY ? Math.floor((my / mh) * h) : h - 1 - Math.floor((my / mh) * h);
-            const v = sliceData[sy * w + sx];
-            const norm = (v - globalMin) / dataRange;
-            const t = Math.round(Math.max(0, Math.min(1, (norm - lo) / range)) * 255) / 255;
-            const [r, g, b] = cmapFn(t);
-            const idx = (my * mw + mx) * 4;
-            pixels[idx] = r;
-            pixels[idx + 1] = g;
-            pixels[idx + 2] = b;
-            pixels[idx + 3] = 255;
-          }
-        }
-        mctx.putImageData(imgData, 0, 0);
-      }
-      if (shouldRelease) float32Pool.release(sliceData);
-    }
+    const data = existingSliceData || extractSlice(axis as Axis, sliceIdx[axis as Axis]);
+    const img = compareMode ? cmpImg(0) : null;
+    const flips = img?.header ? computeFlipsForHeader(img.header)[axis as Axis] : viewFlips[axis];
+    paintMinimap(
+      minimapCanvas,
+      mw,
+      mh,
+      data,
+      w,
+      h,
+      !!flips?.flipX,
+      !!flips?.flipY,
+      img?.colormap ?? colormap,
+      windowLevel - windowWidth * 0.5,
+      windowWidth,
+      img?.min ?? globalMin,
+      img?.max ?? globalMax,
+    );
   }
 
   const rw = mw / zoom;
@@ -3738,15 +3359,44 @@ function updateDirectionLabels(axis: string) {
   labels.forEach((label) => {
     const el = label as HTMLElement;
     const pos = el.className.split(' ').find((c) => c.startsWith('dir-'));
-    if (pos === 'dir-l') el.textContent = labelsX.left;
-    else if (pos === 'dir-r') el.textContent = labelsX.right;
-    else if (pos === 'dir-a') el.textContent = labelsY.top;
-    else if (pos === 'dir-p') el.textContent = labelsY.bottom;
+    const text =
+      pos === 'dir-l'
+        ? labelsX.left
+        : pos === 'dir-r'
+          ? labelsX.right
+          : pos === 'dir-a'
+            ? labelsY.top
+            : pos === 'dir-p'
+              ? labelsY.bottom
+              : null;
+    if (text !== null && text !== el.textContent) el.textContent = text;
   });
+}
+
+function paintVolumePlane(axis: Axis) {
+  // Skip the actual strided gather/shader work for maximized layouts.
+  if (maximizedView && axis !== maximizedView) return;
+  const { width, height, pixelW, pixelH } = getAxisGeometry(axis);
+  if (renderMode === 'volume' && axis === 'axial' && volumeRaycaster?.isReady()) {
+    renderVolume3D();
+    return;
+  }
+  if (
+    renderMode !== 'volume' &&
+    timeIdx === 0 &&
+    renderBackend !== 'canvas2d' &&
+    renderBackend !== 'webgl2d' &&
+    sliceGL?.isVolume3DReady()
+  ) {
+    paintSlice3D(axis, width, height, pixelW, pixelH);
+  } else {
+    paintSlice(axis, extractSlice(axis, sliceIdx[axis]), width, height, pixelW, pixelH);
+  }
 }
 
 function renderAllViews() {
   if (!header) return;
+  pendingAxisRenders.clear();
   const { nx, ny, nz, dx, dy, dz } = header;
 
   if (!compareMode) {
@@ -3770,28 +3420,11 @@ function renderAllViews() {
     return;
   }
 
-  if (volumeData) {
-    // When WebGL3D/WebGPU texture is ready, skip CPU extractSlice — GPU samples directly
-    const renderer3D = glRenderers.axial;
-    const hasVolume3D =
-      renderMode !== 'volume' &&
-      timeIdx === 0 &&
-      renderer3D &&
-      renderer3D.isVolume3DReady() &&
-      renderBackend !== 'canvas2d' &&
-      renderBackend !== 'webgl2d';
-    if (hasVolume3D) {
-      // GPU path: paintSlice3D uses 3D texture sampling, no CPU extraction needed
-      paintSlice3D('axial', nx, ny, nx * dx, ny * dy);
-      paintSlice3D('coronal', nx, nz, nx * dx, nz * dz);
-      paintSlice3D('sagittal', ny, nz, ny * dy, nz * dz);
-    } else {
-      paintSlice('axial', extractSlice('axial', sliceIdx.axial), nx, ny, nx * dx, ny * dy);
-      paintSlice('coronal', extractSlice('coronal', sliceIdx.coronal), nx, nz, nx * dx, nz * dz);
-      paintSlice('sagittal', extractSlice('sagittal', sliceIdx.sagittal), ny, nz, ny * dy, nz * dz);
-    }
-    if (mipInitialized) paintMIP();
+  if (volumeHasTimepoint(timeIdx)) {
+    for (const axis of ['axial', 'coronal', 'sagittal'] as const) paintVolumePlane(axis);
+    if (!maximizedView || maximizedView === 'mip') scheduleMIPRender(false);
   } else {
+    if (images[activeImageIdx]?.navigation && (!maximizedView || maximizedView === 'mip')) scheduleMIPRender(false);
     // LOD-aware rendering: use best available LOD level
     for (const axis of ['axial', 'coronal', 'sagittal'] as const) {
       const lodLevel = currentLOD[axis];
@@ -3814,12 +3447,6 @@ function renderAllViews() {
   updateAllInfo();
   if (crosshairVisible) updateCoordInfoFromCenter();
   paintMeasurements();
-
-  if (volumeData) {
-    preloadSlices('axial', sliceIdx.axial);
-    preloadSlices('coronal', sliceIdx.coronal);
-    preloadSlices('sagittal', sliceIdx.sagittal);
-  }
 }
 
 function updateCoordInfoFromCenter() {
@@ -3885,131 +3512,152 @@ function updateCoordInfoFromCenter() {
   coordEl.textContent = `x=${cx} y=${cy} z=${cz}\nValue: ${val.toFixed(4)}`;
 }
 
-function extractSliceFromImage(img: VolumeImage, axis: 'axial' | 'coronal' | 'sagittal', idx: number): Float32Array {
-  const savedTime = timeIdx;
-  timeIdx = Math.min(timeIdx, Math.max(0, (img.header?.nt || 1) - 1));
-  const savedHeader = header;
-  const savedData = volumeData;
-  const savedSlope = dataSlope;
-  const savedInter = dataInter;
-  header = img.header;
-  volumeData = img.data;
-  dataSlope = img.slope;
-  dataInter = img.inter;
-  const maxIdx = axis === 'axial' ? img.header!.nz - 1 : axis === 'coronal' ? img.header!.ny - 1 : img.header!.nx - 1;
-  const slice = extractSlice(axis, Math.max(0, Math.min(maxIdx, idx)));
-  timeIdx = savedTime;
-  header = savedHeader;
-  volumeData = savedData;
-  dataSlope = savedSlope;
-  dataInter = savedInter;
-  return slice;
+function extractSliceFromImage(img: VolumeImage, axis: Axis, idx: number): Float32Array {
+  const h = img.header;
+  if (!h || !img.data) return new Float32Array(0);
+  const t = Math.min(timeIdx, Math.max(0, (h.nt || 1) - 1));
+  const max = axis === 'axial' ? h.nz : axis === 'coronal' ? h.ny : h.nx;
+  return sliceRenderCache.read(img.data, h, axis, Math.max(0, Math.min(max - 1, idx)), t, img.slope, img.inter);
 }
 
-function paintMIP(interactive = false) {
-  if (!header) return;
-  if (!volumeData || !fullVolumeLoaded) {
-    const source = images[activeImageIdx];
-    void ensureFullVolumeForTool().then((ok) => {
-      if (ok && images[activeImageIdx] === source) paintMIP(interactive);
-    });
-    return;
-  }
-  const frame = header.nx * header.ny * header.nz;
-  if (!volumeHasTimepoint(timeIdx)) return;
-  const mip = computeMIP(viewState.mip.rot, interactive, {
-    header,
-    volumeData: volumeData.subarray(frame * timeIdx, frame * (timeIdx + 1)),
-    dataSlope,
-    dataInter,
-    globalMin,
-  });
-  const outW = mip.w,
-    outH = mip.h;
-  if (!outW || !outH) return;
-
-  // MIP pixels are square in world mm, so aspect = outW / outH directly
+const mipRunner = new MipRunner(ensureWorkerBlobUrl);
+let mipRequest = 0;
+let mipSource = '';
+function cancelProjection(): void {
+  mipInitialized = false;
+  ++mipRequest;
+  mipRunner.cancel();
+  mipSource = '';
+  const label = canvases.mip.parentElement?.querySelector('.vi');
+  if (label) label.textContent = 'Drag to rotate';
+}
+async function paintMIP(interactive = false, explicit = true): Promise<boolean> {
+  const request = ++mipRequest;
   const canvas = canvases.mip;
-  const dpr = window.devicePixelRatio || 1;
   const container = canvas.parentElement!;
-  const dw = container.clientWidth;
-  const dh = container.clientHeight;
-  if (dw === 0 || dh === 0) return;
-
-  const ar = outW / outH;
-  let cw: number, ch: number;
-  if (dw / dh > ar) {
-    ch = dh;
-    cw = Math.floor(dh * ar);
-  } else {
-    cw = dw;
-    ch = Math.floor(dw / ar);
+  if (!header || !container.clientWidth || !container.clientHeight) {
+    mipRunner.cancel();
+    return false;
   }
-
-  canvas.style.width = cw + 'px';
-  canvas.style.height = ch + 'px';
-  canvas.width = cw * dpr;
-  canvas.height = ch * dpr;
-
-  const ctx = canvas.getContext('2d')!;
-  ctx.imageSmoothingEnabled = false;
-
-  const imgData = ctx.createImageData(outW, outH);
-  const pixels = imgData.data;
-  const cmapFn = COLORMAPS[colormap] || COLORMAPS.gray;
-  const lo = windowLevel - windowWidth * 0.5;
-  const hi = windowLevel + windowWidth * 0.5;
-  const range = hi - lo || 1;
-  const dataRange = globalMax - globalMin || 1;
-
-  for (let i = 0; i < outW * outH; i++) {
-    const norm = (mip.data[i] - globalMin) / dataRange;
-    const t = Math.round(Math.max(0, Math.min(1, (norm - lo) / range)) * 255) / 255;
-    const [r, g, b] = cmapFn(t);
-    const idx = i * 4;
-    pixels[idx] = r;
-    pixels[idx + 1] = g;
-    pixels[idx + 2] = b;
-    pixels[idx + 3] = 255;
+  const img = images[activeImageIdx];
+  const grid = !volumeData && img?.navigation?.time === timeIdx ? img.navigation : undefined;
+  const label = container.querySelector('.vi');
+  if (!grid && (!volumeData || !fullVolumeLoaded)) {
+    if (!explicit) return false;
+    if (label) label.textContent = 'Loading 3D…';
+    if (!(await ensureFullVolumeForTool()) || img !== images[activeImageIdx] || request !== mipRequest) {
+      if (request === mipRequest && label) label.textContent = '3D unavailable · click to retry';
+      return false;
+    }
   }
+  const src = grid?.data ?? volumeData;
+  if (!src || (!grid && !volumeHasTimepoint(timeIdx))) return false;
+  const t = timeIdx,
+    h = header;
+  const { nx, ny, nz, dx, dy, dz } = grid
+    ? {
+        nx: grid.outNx,
+        ny: grid.outNy,
+        nz: grid.outNz,
+        dx: h.dx * grid.factor,
+        dy: h.dy * grid.factor,
+        dz: h.dz * grid.factor,
+      }
+    : h;
+  const frame = nx * ny * nz;
+  mipInitialized = true;
+  const rotation = viewState.mip.rot.slice();
+  const source = `${objectId(src)}:${objectId(h)}:${t}:${dataSlope}:${dataInter}:${globalMin}`;
+  const key = `${source}:${rotation.join(',')}:${interactive}`;
+  if (source !== mipSource) {
+    canvas.getContext('2d')?.clearRect(0, 0, canvas.width, canvas.height);
+    mipSource = source;
+  }
+  if (label) label.textContent = interactive ? 'Preview' : 'Computing…';
+  try {
+    const mip = await mipRunner.run(key, rotation, interactive, {
+      header: { nx, ny, nz, dx, dy, dz },
+      volumeData: grid ? grid.data : src.subarray(t * frame, (t + 1) * frame),
+      dataSlope: grid ? 1 : dataSlope,
+      dataInter: grid ? 0 : dataInter,
+      globalMin,
+    });
+    if (
+      !mip ||
+      request !== mipRequest ||
+      img !== images[activeImageIdx] ||
+      (grid ? img.navigation !== grid || !!volumeData : src !== volumeData) ||
+      t !== timeIdx ||
+      h !== header ||
+      rotation.some((n, i) => n !== viewState.mip.rot[i])
+    )
+      return false;
+    const outW = mip.w,
+      outH = mip.h;
+    const dw = container.clientWidth,
+      dh = container.clientHeight;
+    if (!dw || !dh) return false;
+    const dpr = window.devicePixelRatio || 1;
+    const ar = outW / outH;
+    let cw: number, ch: number;
+    if (dw / dh > ar) {
+      ch = dh;
+      cw = Math.floor(dh * ar);
+    } else {
+      cw = dw;
+      ch = Math.floor(dw / ar);
+    }
 
-  const tc = document.createElement('canvas');
-  tc.width = outW;
-  tc.height = outH;
-  const tctx = tc.getContext('2d')!;
-  tctx.putImageData(imgData, 0, 0);
-
-  ctx.fillStyle = '#000';
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
-  ctx.drawImage(tc, 0, 0, canvas.width, canvas.height);
+    canvas.style.width = cw + 'px';
+    canvas.style.height = ch + 'px';
+    const width = Math.max(1, Math.round(cw * dpr)),
+      height = Math.max(1, Math.round(ch * dpr));
+    if (canvas.width !== width) canvas.width = width;
+    if (canvas.height !== height) canvas.height = height;
+    const ctx = canvas.getContext('2d')!;
+    ctx.imageSmoothingEnabled = false;
+    const tc = slicePainter.draw(
+      'mip',
+      mip.data,
+      outW,
+      outH,
+      colormap,
+      windowLevel - windowWidth * 0.5,
+      windowWidth,
+      globalMin,
+      globalMax,
+    );
+    ctx.drawImage(tc, 0, 0, width, height);
+    if (label) label.textContent = grid ? '3D preview · drag to rotate' : interactive ? 'Preview' : 'Drag to rotate';
+    return true;
+  } catch (err) {
+    if (request === mipRequest) {
+      if (label) label.textContent = 'Projection failed';
+      console.error('MIP failed:', err);
+    }
+    return false;
+  }
 }
 
-// rAF-coalesced MIP renders: at most one per display frame. `interactive`
-// tracks whether any pending request came from an active drag — dragging
-// renders a cheaper preview, idle renders (and drag end) render full quality.
+// Latest input wins, including pointer-up in the same frame as a move.
 let mipRenderScheduled = false;
 let mipInteractivePending = false;
-
 function scheduleMIPRender(interactive: boolean): void {
-  mipInteractivePending = mipInteractivePending || interactive;
+  mipInteractivePending = interactive;
   if (mipRenderScheduled) return;
   mipRenderScheduled = true;
-  const img = images[activeImageIdx];
-  requestAnimationFrame(() => {
+  requestPaint(() => {
     mipRenderScheduled = false;
-    const wasInteractive = mipInteractivePending;
-    mipInteractivePending = false;
-    if (img === images[activeImageIdx]) paintMIP(wasInteractive);
+    if (
+      !compareMode &&
+      (fullVolumeLoaded || images[activeImageIdx]?.navigation?.time === timeIdx) &&
+      (!maximizedView || maximizedView === 'mip')
+    )
+      void paintMIP(mipInteractivePending, false);
   });
 }
 
-// ── rAF-coalesced single-view renders ──
-// Trackpad/wheel events can fire faster than the display refresh; rendering
-// synchronously per threshold crossing painted 2-3x per frame. sliceIdx
-// state updates immediately (UI logic stays consistent); only the paint is
-// batched to at most one per axis per display frame.
-const pendingAxisRenders = new Set<'axial' | 'coronal' | 'sagittal'>();
-let axisRenderTimer: number | null = null;
+const pendingAxisRenders = new PaintQueue(updateSingleView, requestPaint);
 
 function requestPaint(callback: () => void): number {
   let done = false;
@@ -4022,15 +3670,17 @@ function requestPaint(callback: () => void): number {
   const timeout = window.setTimeout(run, 150);
   return requestAnimationFrame(run);
 }
-function scheduleSingleViewRender(axis: 'axial' | 'coronal' | 'sagittal'): void {
-  pendingAxisRenders.add(axis);
-  if (axisRenderTimer !== null) return;
-  axisRenderTimer = requestPaint(() => {
-    axisRenderTimer = null;
-    const axes = [...pendingAxisRenders];
-    pendingAxisRenders.clear();
-    for (const a of axes) updateSingleView(a);
-  });
+function scheduleSingleViewRender(axis: Axis): void {
+  if (!header) return;
+  const { width, height } = getAxisGeometry(axis);
+  pendingAxisRenders.request(
+    axis,
+    !compareMode &&
+      renderMode === 'slice' &&
+      renderBackend === 'canvas2d' &&
+      document.visibilityState === 'visible' &&
+      width * height <= 512 * 1024,
+  );
 }
 
 function updateSingleView(axis: 'axial' | 'coronal' | 'sagittal') {
@@ -4045,39 +3695,12 @@ function updateSingleView(axis: 'axial' | 'coronal' | 'sagittal') {
     updateSliceInfo(axis);
     updateSliderValues();
     if (crosshairVisible) updateCoordInfoFromCenter();
-    updateAllCrosshairs();
+    updateAllCrosshairs(axis);
     return;
   }
 
   if (volumeHasTimepoint(timeIdx)) {
-    // Skip CPU extractSlice when 3D texture is ready (first timepoint only)
-    const renderer3D = glRenderers[axis as Axis];
-    const hasVolume3D =
-      renderMode !== 'volume' &&
-      timeIdx === 0 &&
-      renderer3D &&
-      renderer3D.isVolume3DReady() &&
-      renderBackend !== 'canvas2d' &&
-      renderBackend !== 'webgl2d';
-    if (hasVolume3D) {
-      const pixelW = axis === 'sagittal' ? ny * dy : nx * dx;
-      const pixelH = axis === 'axial' ? ny * dy : nz * dz;
-      paintSlice3D(
-        axis,
-        axis === 'axial' ? nx : axis === 'coronal' ? nx : ny,
-        axis === 'axial' ? ny : axis === 'coronal' ? nz : nz,
-        pixelW,
-        pixelH,
-      );
-    } else {
-      const { width, height, pixelW, pixelH } = getAxisGeometry(axis);
-      const plane = extractSlice(axis, sliceIdx[axis]);
-      try {
-        paintSlice(axis, plane, width, height, pixelW, pixelH);
-      } finally {
-        float32Pool.release(plane);
-      }
-    }
+    paintVolumePlane(axis);
   } else {
     // LOD-aware rendering for single view update
     const lodLevel = currentLOD[axis];
@@ -4100,10 +3723,8 @@ function updateSingleView(axis: 'axial' | 'coronal' | 'sagittal') {
   if (crosshairVisible) updateCoordInfoFromCenter();
 
   // Scrolling one axis moves the crosshair in the other two views — update all.
-  updateAllCrosshairs();
+  updateAllCrosshairs(axis);
   if (measurements.length || measureDragStart) paintMeasurements();
-
-  if (volumeHasTimepoint(timeIdx)) preloadSlices(axis, sliceIdx[axis]);
 }
 
 function updateAllInfo() {
@@ -4121,9 +3742,13 @@ function updateSliceInfo(axis: 'axial' | 'coronal' | 'sagittal') {
   const max = axis === 'axial' ? header.nz : axis === 'coronal' ? header.ny : header.nx;
   const shown = currentSlices[axis];
   const pending = !volumeData && (!shown || shown.index !== sliceIdx[axis] || shown.time !== timeIdx);
-  el.textContent = pending
-    ? `Loading ${sliceIdx[axis] + 1}/${max}…`
-    : `${sliceIdx[axis] + 1}/${max}${!volumeData && shown && shown.factor > 1 ? (shown.approximate ? ' · Preview 1/' : ' · 1/') + shown.factor : ''}`;
+  const prefix = `${sliceIdx[axis] + 1}/${max}`;
+  let text = pending ? `Loading ${prefix}…` : prefix;
+  if (!pending && !volumeData && shown) {
+    if (shown.scannedRows) text += ` · Preview · ${Math.floor((100 * shown.scannedRows) / shown.height)}% scanned`;
+    else if (shown.factor > 1) text += (shown.approximate ? ' · Preview 1/' : ' · 1/') + shown.factor;
+  }
+  if (el.textContent !== text) el.textContent = text;
 }
 
 function updateSliderValues() {
@@ -4151,15 +3776,14 @@ function updateSliderValues() {
     const sl = document.getElementById(s.slider) as HTMLInputElement;
     const ssl = document.getElementById(s.sideSlider) as HTMLInputElement;
     const vl = document.getElementById(s.val) as HTMLSpanElement;
-    if (sl) {
-      sl.max = String(s.max);
-      sl.value = String(sliceIdx[s.axis as keyof typeof sliceIdx]);
+    const max = String(s.max);
+    const current = String(sliceIdx[s.axis as Axis]);
+    for (const input of [sl, ssl]) {
+      if (!input) continue;
+      if (input.max !== max) input.max = max;
+      if (input.value !== current) input.value = current;
     }
-    if (ssl) {
-      ssl.max = String(s.max);
-      ssl.value = String(sliceIdx[s.axis as keyof typeof sliceIdx]);
-    }
-    if (vl) vl.textContent = String(sliceIdx[s.axis as keyof typeof sliceIdx]);
+    if (vl && vl.textContent !== current) vl.textContent = current;
   }
 
   const nt = Math.max(1, header.nt || 1);
@@ -4167,13 +3791,15 @@ function updateSliderValues() {
   const tsl = document.getElementById('time-slider-side') as HTMLInputElement | null;
   const tvl = document.getElementById('time-val') as HTMLSpanElement | null;
   if (timeRow) timeRow.style.display = nt > 1 ? '' : 'none';
+  const current = String(Math.min(timeIdx, nt - 1));
   if (tsl) {
-    tsl.max = String(Math.max(0, nt - 1));
-    tsl.value = String(Math.min(timeIdx, nt - 1));
-    tsl.setAttribute('aria-valuemax', String(Math.max(0, nt - 1)));
-    tsl.setAttribute('aria-valuenow', String(timeIdx));
+    const max = String(nt - 1);
+    if (tsl.max !== max) tsl.max = max;
+    if (tsl.value !== current) tsl.value = current;
+    if (tsl.getAttribute('aria-valuemax') !== max) tsl.setAttribute('aria-valuemax', max);
+    if (tsl.getAttribute('aria-valuenow') !== current) tsl.setAttribute('aria-valuenow', current);
   }
-  if (tvl) tvl.textContent = String(timeIdx);
+  if (tvl && tvl.textContent !== current) tvl.textContent = current;
 }
 
 function updateFileInfo() {
@@ -4208,62 +3834,44 @@ function updateFileInfo() {
 function autoContrast() {
   if (globalMin === globalMax) return;
 
-  // Collect samples normalized to [0,1] using each volume's own min/max.
-  // This matches how renderSliceToTempCanvas applies W/L: each image is
-  // independently normalized before the global W/L is applied, so the
-  // W/L must be computed in normalized space to work for all images.
+  // Fit the displayed frame in each image's own normalized space. A
+  // different timepoint, NaN or Infinity must not poison the slider values.
   const samples: number[] = [];
-
-  // Primary volume (img0)
-  if (volumeData && volumeData.length > 0) {
-    const n = volumeData.length;
-    const sampleSize = Math.min(10000, n);
-    const step = Math.max(1, Math.floor(n / sampleSize));
-    const s = dataSlope;
-    const t = dataInter;
-    const range0 = globalMax - globalMin || 1;
-    for (let i = 0; i < n; i += step) {
-      samples.push((volumeData[i] * s + t - globalMin) / range0);
+  const add = (
+    src: TypedArray | undefined,
+    min: number,
+    max: number,
+    s = 1,
+    b = 0,
+    start = 0,
+    count = src?.length ?? 0,
+    limit = 3000,
+  ) => {
+    if (!src?.length) return;
+    const stop = Math.min(start + count, src.length),
+      step = Math.max(1, Math.ceil(count / limit));
+    const span = max - min || 1;
+    for (let i = start; i < stop; i += step) {
+      const value = (src[i] * s + b - min) / span;
+      if (Number.isFinite(value)) samples.push(value);
     }
-  } else {
-    // Fallback to preview slices before the full volume is loaded
-    const range0 = globalMax - globalMin || 1;
-    const addSlice = (slice: Float32Array | undefined) => {
-      if (!slice || slice.length === 0) return;
-      const step = Math.max(1, Math.floor(slice.length / 3000));
-      for (let i = 0; i < slice.length; i += step) samples.push((slice[i] - globalMin) / range0);
-    };
-    addSlice(currentSlices.axial?.data);
-    addSlice(currentSlices.coronal?.data);
-    addSlice(currentSlices.sagittal?.data);
-  }
-
-  // Secondary volume (img1) in compare mode — sample and normalize
-  // using img1's own range so the W/L works for both images.
+  };
+  const addVolume = (src: TypedArray, h: NiiHeader, min: number, max: number, s: number, b: number) => {
+    const frame = h.nx * h.ny * h.nz;
+    const t = Math.min(timeIdx, (h.nt || 1) - 1);
+    add(src, min, max, s, b, frame * t, frame, 10000);
+  };
   if (compareMode && images.length >= 2) {
-    const img1 = cmpImg(1);
-    if (!img1) return;
-    const range1 = img1.max - img1.min || 1;
-    if (img1.data && img1.data.length > 0) {
-      const d1 = img1.data;
-      const n1 = d1.length;
-      const sampleSize1 = Math.min(10000, n1);
-      const step1 = Math.max(1, Math.floor(n1 / sampleSize1));
-      const s1 = img1.slope || 1;
-      const t1 = img1.inter || 0;
-      for (let i = 0; i < n1; i += step1) {
-        samples.push((d1[i] * s1 + t1 - img1.min) / range1);
-      }
-    } else if (img1.preview) {
-      const addSlice = (slice: Float32Array | undefined) => {
-        if (!slice || slice.length === 0) return;
-        const step = Math.max(1, Math.floor(slice.length / 3000));
-        for (let i = 0; i < slice.length; i += step) samples.push((slice[i] - img1.min) / range1);
-      };
-      addSlice(img1.preview.axial);
-      addSlice(img1.preview.coronal);
-      addSlice(img1.preview.sagittal);
+    for (const which of [0, 1] as const) {
+      const img = cmpImg(which);
+      if (!img?.header) continue;
+      if (img.data) addVolume(img.data, img.header, img.min, img.max, img.slope, img.inter);
+      else if (!timeIdx && img.preview) for (const src of Object.values(img.preview)) add(src, img.min, img.max);
     }
+  } else if (volumeData && header && volumeHasTimepoint(timeIdx)) {
+    addVolume(volumeData, header, globalMin, globalMax, dataSlope, dataInter);
+  } else {
+    for (const src of Object.values(currentSlices)) if (src?.time === timeIdx) add(src.data, globalMin, globalMax);
   }
 
   if (samples.length === 0) return;
@@ -4273,6 +3881,7 @@ function autoContrast() {
   const p99Idx = Math.floor(samples.length * 0.99);
   const p1 = samples[p1Idx];
   const p99 = samples[p99Idx];
+  if (!(p99 > p1)) return;
 
   // W/L is in normalized [0,1] space — works for all images
   windowLevel = (p1 + p99) / 2;
@@ -4283,8 +3892,7 @@ function autoContrast() {
   if (wwSlider) wwSlider.value = String(Math.round(windowWidth * 100));
   if (wlSlider) wlSlider.value = String(Math.round(windowLevel * 100));
 
-  if (volumeHasTimepoint(timeIdx)) renderAllViews();
-  else void refreshSlices(['axial', 'coronal', 'sagittal']);
+  renderAllViews();
 }
 
 function resetViews() {
@@ -4458,7 +4066,10 @@ function toggleMaximize(view: string) {
     });
   }
 
-  requestAnimationFrame(() => renderAllViews());
+  requestAnimationFrame(() => {
+    renderAllViews();
+    if (maximizedView === 'mip' && !volumeData && !images[activeImageIdx]?.navigation) void paintMIP();
+  });
 }
 
 function applyPreviewData(previewData: PreviewData) {
@@ -4571,14 +4182,28 @@ let directPreviewReceived = false;
 let directPreviewTimer: number | null = null;
 
 // Independent decoders and manual full-volume promises, keyed by host load ID.
-const transfers = new Map<string, RelayTransfer>();
-const waitingForVolume = new Map<string, { finish: (err?: unknown) => void }>();
+const transfers = new Map<string, RelaySession>();
+let nextHostTransfer = 0;
+const waitingForVolume = new Map<
+  string,
+  { id: number; reason: VolumeLoadReason; requestedAt: number; finish: (err?: unknown) => void }
+>();
+
+function cancelInactiveHostTransfers(keep?: string): void {
+  for (const [loadId, wait] of waitingForVolume) {
+    if (loadId !== keep && wait.reason === 'auto') finishHostLoad(loadId, makeAbortError());
+  }
+}
 
 function finishHostLoad(loadId: string, err?: unknown) {
+  if (err) {
+    transfers.get(loadId)?.abort(err);
+    transfers.delete(loadId);
+  }
   waitingForVolume.get(loadId)?.finish(err);
   if (err) {
     const img = images.find((x) => x.loadId === loadId);
-    if (img) img.state = img.preview ? 'preview' : 'error';
+    if (img) img.state = img.preview || (img.header && isAbortError(err)) ? 'preview' : 'error';
     if (img?.preview && loadId === currentLoadId && hostSliceMode) showSliceModeBadge();
     if (loadId === currentLoadId && !isAbortError(err)) {
       if (img?.preview) showToast(errorMessage(err));
@@ -4590,10 +4215,15 @@ function finishHostLoad(loadId: string, err?: unknown) {
   }
 }
 
-async function requestHostVolume(img: VolumeImage): Promise<void> {
+async function requestHostVolume(img: VolumeImage, reason: VolumeLoadReason = 'user'): Promise<void> {
   if (img.data) return;
-  if (img.loadPromise) return img.loadPromise;
   const loadId = img.loadId!;
+  if (img.loadPromise) {
+    const pending = waitingForVolume.get(loadId);
+    if (pending && reason === 'user') pending.reason = 'user';
+    return img.loadPromise;
+  }
+  const transferId = ++nextHostTransfer;
   img.state = 'loading';
   if (img === images[activeImageIdx]) {
     const button = lowResBadge?.querySelector('button');
@@ -4602,28 +4232,35 @@ async function requestHostVolume(img: VolumeImage): Promise<void> {
       button.textContent = 'Loading full volume…';
     }
   }
-  img.loadPromise = new Promise<void>((resolve, reject) => {
+  const promise = new Promise<void>((resolve, reject) => {
     const timeout = window.setTimeout(
       () => finishHostLoad(loadId, new Error('Volume transfer timed out. Retry.')),
       180000,
     );
     waitingForVolume.set(loadId, {
+      requestedAt: performance.now(),
+      id: transferId,
+      reason,
       finish(err) {
         window.clearTimeout(timeout);
         waitingForVolume.delete(loadId);
-        if (err) reject(err);
-        else resolve();
+        if (err) {
+          vscode.postMessage({ type: 'cancelHostTransfer', loadId, transferId });
+          reject(err);
+        } else resolve();
       },
     });
     vscode.postMessage({
       type: 'remoteHttpFallback',
       loadId,
+      transferId,
       webviewId: currentWebviewId,
       reason: 'Requested full volume',
     });
   }).finally(() => {
-    img.loadPromise = undefined;
+    if (img.loadPromise === promise) img.loadPromise = undefined;
   });
+  img.loadPromise = promise;
   return img.loadPromise;
 }
 
@@ -4664,6 +4301,7 @@ const registration = new RegistrationController({
 });
 
 function activateReference(img: VolumeImage) {
+  cancelInactiveHostTransfers(img.loadId);
   if (images[activeImageIdx] !== img) {
     rememberTime();
     timeIdx = img.time ?? timeIdx;
@@ -4710,6 +4348,62 @@ function enterCompareOverlayUI(): void {
   renderAllViews();
 }
 
+const navigationCache = new NavigationCache();
+let gridRequest: number | undefined;
+function requestNavigationGrid(): void {
+  if (gridRequest !== undefined) window.clearTimeout(gridRequest);
+  gridRequest = undefined;
+  const img = images[activeImageIdx],
+    t = timeIdx,
+    route = img?.route;
+  if (route && hostSliceMode && !img.data && enableLOD) {
+    // A time change keeps the old grid in the LRU, never on the new frame.
+    if (img.navigation && img.navigation.time !== t) {
+      navigationCache.set(route, img.navigation);
+      img.navigation = undefined;
+    }
+    img.navigation ??= navigationCache.get(route, t);
+    if (img.navigation) scheduleMIPRender(false);
+  }
+  if (
+    !enableLOD ||
+    !hostSliceMode ||
+    !route?.entryId ||
+    img.data ||
+    !img.loadId ||
+    img.navigation?.time === t ||
+    (!img.preParsedHeader && !/\.nii(?:\.gz)?$/i.test(img.name))
+  )
+    return;
+  const send = () => {
+    if (
+      img !== images[activeImageIdx] ||
+      t !== timeIdx ||
+      img.route !== route ||
+      img.data ||
+      img.navigation?.time === t
+    )
+      return;
+    vscode.postMessage({ type: 'navigationRequest', loadId: img.loadId, entryId: route.entryId, time: t });
+  };
+  if ((img.header?.nt || 1) > 1) {
+    const deadline = performance.now() + 80;
+    const finish = () => {
+      if (gridRequest !== timer) return;
+      window.clearTimeout(timer);
+      gridRequest = undefined;
+      send();
+    };
+    const check = () => {
+      if (gridRequest !== timer) return;
+      if (performance.now() >= deadline) finish();
+      else requestAnimationFrame(check);
+    };
+    const timer = (gridRequest = window.setTimeout(finish, 80));
+    requestAnimationFrame(check);
+  } else send();
+}
+
 window.addEventListener('DOMContentLoaded', () => {
   publishPerfMonitor();
   // Pre-warm the Worker blob URL so the first loadVolumeViaWorker()
@@ -4722,24 +4416,49 @@ window.addEventListener('DOMContentLoaded', () => {
 
 window.addEventListener('message', async (e) => {
   const msg = e.data;
+  if (msg.transferId !== undefined && waitingForVolume.get(msg.loadId)?.id !== msg.transferId) return;
   if (msg.type === 'navigationVolume') {
     if (!enableLOD || !msg.loadId) return;
     const img = images.find((im) => im.loadId === msg.loadId);
     if (
       !img?.header ||
       img.data ||
-      !img.route?.gzip ||
+      !img.route ||
       img.route.entryId !== msg.entryId ||
       img.route.token !== (msg.validationToken || '')
     )
       return;
-    img.navigation = readNavigationVolume(msg, img.header);
+    const route = img.route;
+    const time = msg.time ?? 0;
+    try {
+      const data = msg.gzip ? await inflateGzipSlice(msg.data) : msg.data;
+      if (img.data || !images.includes(img) || route !== img.route) return;
+      const grid = readNavigationVolume({ ...msg, data }, img.header);
+      if (!grid || grid.rows !== grid.outNz) return;
+      if (img === images[activeImageIdx]) navigationCache.set(route, grid);
+      if (time !== (img === images[activeImageIdx] ? timeIdx : (img.time ?? 0))) return;
+      img.scanningGrid = undefined;
+      img.navigation = grid;
+      if (msg.seekable && img === images[activeImageIdx]) {
+        for (const axis of ['axial', 'coronal', 'sagittal'] as const) {
+          hostSliceSlow[axis] = false;
+          hostSliceSlowKnown[axis] = true;
+        }
+      }
+    } catch {
+      return;
+    }
     // Fill a missing plane immediately if a wheel arrived before the grid.
     // Leave the exact fetch (or its debounce timer) running.
     if (img.navigation && img === images[activeImageIdx] && !volumeData && hostSliceMode) {
+      scheduleMIPRender(false);
+      if (msg.seekable) primeHostNeighbours();
+      if (activeLoadDebounceTimer !== null && scheduledActiveIndex === activeImageIdx && !img.loadPromise) {
+        scheduleActiveImageLoad(activeImageIdx, true);
+      }
       for (const axis of interactiveAxes) {
         const shown = currentSlices[axis];
-        if (shown?.index === sliceIdx[axis] && shown.time === timeIdx) continue;
+        if (shown?.index === sliceIdx[axis] && shown.time === timeIdx && !shown.scannedRows) continue;
         const frame = navigationSlice(img.navigation, axis, sliceIdx[axis], timeIdx);
         if (frame) {
           currentSlices[axis] = frame;
@@ -4786,6 +4505,7 @@ window.addEventListener('message', async (e) => {
   }
 
   if (msg.type === 'newImage') {
+    cancelInactiveHostTransfers();
     clearFastPathWatchdog();
     if (directPreviewTimer) {
       window.clearTimeout(directPreviewTimer);
@@ -5053,6 +4773,7 @@ window.addEventListener('message', async (e) => {
     if (msg.header) {
       seedHostSliceCacheFromPreview(msg);
       showPartialPreviewFromMessage(msg, { fetchMissingSlices: true });
+      if (!isGzip) requestNavigationGrid();
       maybeScheduleFullVolume(activeImageIdx);
     } else {
       loadingText.textContent = 'Loading preview...';
@@ -5211,6 +4932,12 @@ window.addEventListener('message', async (e) => {
   }
 
   if (msg.type !== 'config') return;
+  const configuredAt = performance.now();
+  clearPreviousView();
+  mipInitialized = false;
+  sliceRenderCache.clear();
+  slicePainter.clear();
+  compareRenderer.clearCaches();
 
   broadcastToSliceWorkers({ type: 'cancelVolumeLoad', id: 0 });
   fileUrl = msg.fileUrl;
@@ -5298,6 +5025,7 @@ window.addEventListener('message', async (e) => {
 
   images.push({
     loadId: currentLoadId,
+    configuredAt,
     sourceVersion: msg.validationToken || currentLoadId,
     header: null,
     data: null,
@@ -5374,57 +5102,34 @@ function showSliceModeBadge(): void {
   lowResBadge.style.display = 'block';
 }
 
-function extractAxialZ0(raw: Uint8Array, hdr: NiiHeader): Float32Array | null {
-  const { nx, ny, voxOffset, bytesPerVoxel, datatype, scl_slope, scl_inter, littleEndian } = hdr;
-  const sliceBytes = nx * ny * bytesPerVoxel;
-  if (raw.byteLength < voxOffset + sliceBytes) return null;
-  const slope = scl_slope || 1;
-  const inter = scl_inter || 0;
-  const le = littleEndian;
-  const out = new Float32Array(nx * ny);
-  const view = new DataView(raw.buffer, raw.byteOffset + voxOffset, sliceBytes);
-  for (let i = 0; i < nx * ny; i++) {
-    const off = i * bytesPerVoxel;
-    let val: number;
-    switch (datatype) {
-      case 2:
-        val = view.getUint8(off);
-        break;
-      case 4:
-        val = view.getInt16(off, le);
-        break;
-      case 8:
-        val = view.getInt32(off, le);
-        break;
-      case 16:
-        val = view.getFloat32(off, le);
-        break;
-      case 64:
-        val = view.getFloat64(off, le);
-        break;
-      case 256:
-        val = view.getInt8(off);
-        break;
-      case 512:
-        val = view.getUint16(off, le);
-        break;
-      case 768:
-        val = view.getUint32(off, le);
-        break;
-      default:
-        val = 0;
-    }
-    out[i] = val * slope + inter;
-  }
-  return out;
-}
-
 function applyRemoteOrthoPreview(msg: PreviewData): void {
   if ((volumeData && fullVolumeLoaded) || (msg.url && msg.url !== fileUrl)) return;
   if (msg.validationToken && msg.validationToken !== remotePreviewToken) return;
   if (timeIdx !== 0) return;
   const hdr = (msg.header || header) as NiiHeader | null;
   if (!hdr) return;
+  const active = images[activeImageIdx];
+  if (msg.progressGrid && enableLOD && active && !active.navigation && !volumeData) {
+    const grid = readNavigationVolume(msg.progressGrid, hdr);
+    if (
+      grid &&
+      grid.rows &&
+      grid.rows < grid.outNz &&
+      msg.scannedRows &&
+      (grid.rows - 1) * grid.factor < msg.scannedRows
+    ) {
+      active.scanningGrid = grid;
+      for (const a of ['coronal', 'sagittal', 'axial'] as const) {
+        const shown = currentSlices[a];
+        if (a === 'axial' && !interactiveAxes.has(a)) continue;
+        if (shown?.index === sliceIdx[a] && shown.time === timeIdx && !shown.scannedRows) continue;
+        const preview = navigationSlice(grid, a, sliceIdx[a], timeIdx);
+        if (preview) currentSlices[a] = preview;
+      }
+    }
+  }
+  const partial = msg.scannedRows && msg.scannedRows < hdr.nz ? msg.scannedRows : undefined;
+  if (active && !partial) active.scanningGrid = undefined;
   for (const axis of ['axial', 'coronal', 'sagittal'] as Axis[]) {
     if (interactiveAxes.has(axis)) continue;
     const plane = toFloat32Array(msg[`${axis}Slice`], axis, msg);
@@ -5433,20 +5138,41 @@ function applyRemoteOrthoPreview(msg: PreviewData): void {
     if (plane.length === w * h) {
       sliceIdx[axis] = msg.sliceIdx?.[axis] ?? sliceIdx[axis];
       setCurrentSlice(axis, plane, w, h, 1);
+      if (partial && axis !== 'axial' && currentSlices[axis]) {
+        currentSlices[axis]!.scannedRows = partial;
+        currentSlices[axis]!.approximate = true;
+      }
     }
   }
   if (msg.globalMax > msg.globalMin) {
     globalMin = msg.globalMin;
     globalMax = msg.globalMax;
   }
+  rememberExactPreview();
+  updateSliderValues();
+  renderAllViews();
+}
+
+// Keep only the planes from one fully resolved, first-frame preview.
+// A delayed response must never overwrite a different image or the user's window.
+function rememberExactPreview(adjustRange = false): void {
   const img = images[activeImageIdx];
   if (
     img &&
     (['axial', 'coronal', 'sagittal'] as const).every((axis) => {
       const frame = currentSlices[axis];
-      return frame?.factor === 1 && frame.time === 0 && frame.index === sliceIdx[axis];
+      return frame?.factor === 1 && !frame.approximate && frame.time === 0 && frame.index === sliceIdx[axis];
     })
   ) {
+    if (adjustRange && windowWidth === initialWindowWidth && windowLevel === initialWindowLevel) {
+      for (const axis of ['coronal', 'sagittal'] as const) {
+        for (const v of currentSlices[axis]!.data) {
+          if (!Number.isFinite(v)) continue;
+          if (v < globalMin) globalMin = v;
+          if (v > globalMax) globalMax = v;
+        }
+      }
+    }
     img.min = globalMin;
     img.max = globalMax;
     img.previewIndex = { ...sliceIdx };
@@ -5456,8 +5182,6 @@ function applyRemoteOrthoPreview(msg: PreviewData): void {
       sagittal: currentSlices.sagittal!.data,
     };
   }
-  updateSliderValues();
-  renderAllViews();
 }
 
 function showPartialPreviewFromMessage(msg: PreviewData, opts?: { fetchMissingSlices?: boolean }): void {
@@ -5542,6 +5266,8 @@ function showPartialPreviewFromMessage(msg: PreviewData, opts?: { fetchMissingSl
   updateSliderValues();
   updateImagePicker();
   renderAllViews();
+  const previewImage = images[activeImageIdx];
+  if (axial.length && previewImage?.configuredAt != null) previewImage.previewAt ??= performance.now();
   loading.style.display = 'none';
   updateProgress(0.35, deferFullVolume ? 'Slices on demand' : 'Loading volume...');
   setupInteraction();
@@ -5561,7 +5287,30 @@ function showPartialPreviewFromMessage(msg: PreviewData, opts?: { fetchMissingSl
         if (!currentSlices.coronal) missing.push('coronal');
         if (!currentSlices.sagittal) missing.push('sagittal');
         if (missing.length > 0) {
-          void refreshSlices(missing, false).catch(() => {});
+          const pending = refreshSlices(missing, false);
+          if (msg.axialFirst) {
+            const img = images[activeImageIdx];
+            const load = currentLoadId;
+            void pending
+              .then(() => {
+                if (
+                  load !== currentLoadId ||
+                  img !== images[activeImageIdx] ||
+                  volumeData ||
+                  timeIdx !== 0 ||
+                  !msg.sliceIdx ||
+                  msg.sliceIdx.axial !== sliceIdx.axial ||
+                  msg.sliceIdx.coronal !== sliceIdx.coronal ||
+                  msg.sliceIdx.sagittal !== sliceIdx.sagittal
+                )
+                  return;
+                const min = globalMin,
+                  max = globalMax;
+                rememberExactPreview(true);
+                if (min !== globalMin || max !== globalMax) renderAllViews();
+              })
+              .catch(() => {});
+          } else void pending.catch(() => {});
         }
       }
     }
@@ -5672,15 +5421,72 @@ function handleDirectPreview(msg: PreviewData): void {
 // load may complete while another image owns the visible canvas.
 function handleChunkedVolume(msg: ChunkedVolumeMessage): void {
   const loadId = msg.loadId || currentLoadId;
+  const target = images.find((img) => img.loadId === loadId);
+  if (target?.data || (target?.route?.hostOnly && !waitingForVolume.has(loadId))) return;
   try {
     let transfer = transfers.get(loadId);
     if (!transfer) {
-      transfer = new RelayTransfer({ ...msg, loadId });
+      const request = waitingForVolume.get(loadId);
+      const relayClock = {
+        firstChunkAt: performance.now(),
+        requestedAt: request?.requestedAt,
+        automatic: request?.reason === 'auto',
+      };
+      const timing = msg.perfExtTiming;
+      const url = win.__NII_WORKER_BLOB_URL__ || cachedBlobUrl;
+      transfer = new RelaySession(url || undefined, !header && currentLoadId === loadId, (event) => {
+        if (transfers.get(loadId) !== transfer) return;
+        if (event.type === 'relayPreview') {
+          if (loadId === currentLoadId && !header) {
+            const h = event.header;
+            showPartialPreviewFromMessage({
+              header: h,
+              axialSlice: event.axial,
+              globalMin: 0,
+              globalMax: 0,
+              slope: h.scl_slope || 1,
+              inter: h.scl_inter || 0,
+              sliceIdx: { axial: 0, coronal: Math.floor(h.ny / 2), sagittal: Math.floor(h.nx / 2) },
+              partialPreview: true,
+            });
+          }
+          return;
+        }
+        transfers.delete(loadId);
+        if (event.type === 'relayError') {
+          finishHostLoad(loadId, new Error(event.error));
+          return;
+        }
+        const { header: h, values, min, max } = event;
+        try {
+          handleCachedVolume(
+            {
+              loadId,
+              header: h,
+              voxelData: values,
+              voxOffset: 0,
+              datatype: h.datatype,
+              voxelLength: values.byteLength,
+              globalMin: min,
+              globalMax: max,
+              slope: h.scl_slope || 1,
+              inter: h.scl_inter || 0,
+              sliceIdx: { axial: Math.floor(h.nz / 2), coronal: Math.floor(h.ny / 2), sagittal: Math.floor(h.nx / 2) },
+              relayClock,
+              perfExtTiming: { ...timing, isRemoteSSH: true, isGzip: msg.isGzip },
+              perfVoxelBytes: values.byteLength,
+            },
+            values,
+          );
+        } catch (err) {
+          finishHostLoad(loadId, err);
+        }
+      });
       transfers.set(loadId, transfer);
-      void readRelayedVolume(transfer, msg.perfExtTiming);
     }
     const fraction = transfer.push({ ...msg, loadId });
-    if (loadId === currentLoadId) updateProgress(0.05 + 0.55 * fraction, 'Streaming volume...');
+    if (loadId === currentLoadId && transfers.get(loadId) === transfer)
+      updateProgress(0.05 + 0.55 * fraction, 'Streaming volume...');
   } catch (err) {
     transfers.get(loadId)?.abort(err);
     transfers.delete(loadId);
@@ -5688,87 +5494,21 @@ function handleChunkedVolume(msg: ChunkedVolumeMessage): void {
   }
 }
 
-async function readRelayedVolume(transfer: RelayTransfer, timing?: Record<string, unknown>): Promise<void> {
-  const { loadId, isGzip } = transfer.info;
-  const reader = transfer.body.getReader();
-  const start = performance.now();
-  let h: NiiHeader | null = null,
-    offset = 0,
-    prefix: Uint8Array[] = [],
-    payload: Uint8Array | null = null;
-  let previewSent = false;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (transfers.get(loadId) !== transfer) return;
-      if (!h) {
-        if (value) {
-          prefix.push(value);
-          offset += value.byteLength;
-        }
-        if (!done && offset < 544) continue;
-        const initial = concatUint8Chunks(prefix, offset);
-        h = parseNiiHeader(initial.buffer as ArrayBuffer, isGzip);
-        const bytes = volumeLayout(h, Number.MAX_SAFE_INTEGER).bytes;
-        payload = new Uint8Array(h.voxOffset + bytes);
-        payload.set(initial.subarray(0, payload.byteLength));
-        prefix = [];
-      } else if (value && payload) {
-        // Ignore padding after the declared voxel range.
-        if (offset < payload.byteLength) payload.set(value.subarray(0, payload.byteLength - offset), offset);
-        offset += value.byteLength;
-      }
-      if (done) break;
-      if (
-        !previewSent &&
-        payload &&
-        currentLoadId === loadId &&
-        !header &&
-        offset >= h.voxOffset + h.nx * h.ny * h.bytesPerVoxel
-      ) {
-        const axial = extractAxialZ0(payload, h);
-        if (axial) {
-          previewSent = true;
-          showPartialPreviewFromMessage({
-            header: h,
-            axialSlice: axial,
-            globalMin: 0,
-            globalMax: 0,
-            slope: h.scl_slope || 1,
-            inter: h.scl_inter || 0,
-            sliceIdx: { axial: 0, coronal: Math.floor(h.ny / 2), sagittal: Math.floor(h.nx / 2) },
-            partialPreview: true,
-          });
-        }
-      }
-    }
-    if (!payload || offset < payload.byteLength || !h) throw new Error('Truncated relayed volume');
-    const stats = computeVolumeStatsWebview(payload, h);
-    handleCachedVolume({
-      loadId,
-      header: h,
-      voxelData: payload.buffer,
-      voxOffset: h.voxOffset,
-      datatype: h.datatype,
-      voxelLength: payload.byteLength - h.voxOffset,
-      globalMin: stats.min,
-      globalMax: stats.max,
-      slope: h.scl_slope || 1,
-      inter: h.scl_inter || 0,
-      sliceIdx: { axial: Math.floor(h.nz / 2), coronal: Math.floor(h.ny / 2), sagittal: Math.floor(h.nx / 2) },
-      perfExtTiming: { ...timing, isRemoteSSH: true, webviewDecompressMs: performance.now() - start },
-      perfVoxelBytes: payload.byteLength - h.voxOffset,
-    });
-  } catch (err) {
-    if (transfers.get(loadId) === transfer) finishHostLoad(loadId, err);
-  } finally {
-    if (transfers.get(loadId) === transfer) transfers.delete(loadId);
-    transfer.abort(makeAbortError());
-    reader.releaseLock();
-  }
+// Compute durations using the webview clock only. Transfer and worker decode overlap.
+function relayDurations(clock: RelayClock, img: VolumeImage, decodedAt: number, renderAt: number) {
+  const { firstChunkAt, requestedAt, automatic } = clock;
+  const { configuredAt, previewAt } = img;
+  return {
+    previewMs: configuredAt != null && previewAt != null ? previewAt - configuredAt : undefined,
+    waitMs: requestedAt != null ? firstChunkAt - requestedAt : undefined,
+    transferDecodeMs: decodedAt - firstChunkAt,
+    requestMs: requestedAt != null ? renderAt - requestedAt : undefined,
+    autoMs: automatic && configuredAt != null ? renderAt - configuredAt : undefined,
+  };
 }
 
-function handleCachedVolume(msg: CachedVolumeMessage): void {
+function handleCachedVolume(msg: CachedVolumeMessage, decodedVoxels?: TypedArray): void {
+  const receiveTime = performance.now();
   const loadId = msg.loadId || currentLoadId;
   const target = images.find((im) => im.loadId === loadId);
   if (loadId !== currentLoadId && !target) return;
@@ -5786,7 +5526,8 @@ function handleCachedVolume(msg: CachedVolumeMessage): void {
   const expected = volumeLayout(msg.header, raw.byteLength, off).bytes;
   if (msg.voxelLength !== undefined && msg.voxelLength !== expected)
     throw new Error('Incorrect voxel length for the declared dimensions');
-  const decoded = volumeView(raw, msg.header, off);
+  // The relay has already checked and converted byte order in its worker.
+  const decoded = decodedVoxels ?? volumeView(raw, msg.header, off);
   const img: VolumeImage = target ?? {
     loadId,
     header: null,
@@ -5805,6 +5546,7 @@ function handleCachedVolume(msg: CachedVolumeMessage): void {
   Object.assign(img, {
     data: decoded,
     navigation: undefined,
+    scanningGrid: undefined,
     header: msg.header,
     min: msg.globalMin,
     max: msg.globalMax,
@@ -5816,16 +5558,12 @@ function handleCachedVolume(msg: CachedVolumeMessage): void {
   if (!target) images.push(img);
   finishHostLoad(loadId);
   if (loadId !== currentLoadId) {
+    evictInactiveImageData([images.indexOf(img)]);
     updateImagePicker();
     return;
   }
   activeImageIdx = images.indexOf(img);
   clearFastPathWatchdog();
-  // Webview performance.now() origin differs from extension host origin,
-  // so we cannot subtract extension sendTime from webview receiveTime.
-  // Instead, we measure the webview-internal interval (receive → render done)
-  // and report it back. Extension reports its own decompress/serial time.
-  const receiveTime = performance.now();
   const extTiming = msg.perfExtTiming || null;
   const voxelBytes = msg.perfVoxelBytes || 0;
   // A full volume can arrive while Remote-SSH slice streaming is active
@@ -5864,14 +5602,13 @@ function handleCachedVolume(msg: CachedVolumeMessage): void {
   timeIdx = Math.min(timeIdx, Math.max(0, (header.nt || 1) - 1));
   sliceRenderCache.clear();
   compareRenderer.clearCaches();
+  sliceGL?.clearVolume3D();
   for (const axis of ['axial', 'coronal', 'sagittal'] as const) {
-    glRenderers[axis]?.clearVolume3D();
     webgpuRenderers[axis]?.clearVolume3D();
   }
   totalVolumeBytes = decoded.byteLength;
   sharedBufferBytes = workerCopyBytes = 0;
   tryUploadVolume3D();
-  sharedBufferBytes = sharedVolumeBuffer?.byteLength ?? 0;
 
   // A background completion must not undo interactive window/level edits.
   if (!wasSliceRelay) {
@@ -5902,23 +5639,22 @@ function handleCachedVolume(msg: CachedVolumeMessage): void {
     maybeScheduleFullVolume(activeImageIdx);
   }
 
-  // ── Performance report ──
-  // Measure wall-clock time for: postMessage transfer + view creation +
-  // SharedArrayBuffer setup + render. Post back to extension so it can
-  // correlate with its own decompress/downcast/cache timings and emit
-  // a full breakdown to the NiftiSpy Performance output channel.
+  // Draw calls have returned. Neither IPC before receipt nor display compositing
+  // can be inferred from the setup interval.
   if (extTiming) {
-    const renderDoneTime = performance.now();
-    const viewSetupMs = +(renderDoneTime - receiveTime).toFixed(1);
+    const renderAt = performance.now();
     vscode.postMessage({
       type: 'perfReport',
-      fileName,
       voxelBytes,
       isGzip: !!extTiming.isGzip,
-      viewSetupMs,
+      format: img.preParsedHeader ? img.name.match(/\.[a-z0-9]{1,8}$/i)?.[0].toLowerCase() : undefined,
+      viewSetupMs: renderAt - receiveTime,
+      relay: msg.relayClock ? relayDurations(msg.relayClock, img, receiveTime, renderAt) : undefined,
       ext: extTiming,
     });
   }
+  // Don't count idle time if this image is later evicted and reloaded.
+  img.configuredAt = img.previewAt = undefined;
 }
 
 function handleLODData(msg: LodDataMessage): void {
@@ -6150,6 +5886,8 @@ function updateProgress(value: number, text?: string, detail?: string) {
 }
 
 function clearPreviousView() {
+  cancelProjection();
+  pendingAxisRenders.clear();
   for (const k of Object.keys(lodData)) delete lodData[Number(k)];
   currentLOD.axial = currentLOD.sagittal = currentLOD.coronal = 2;
   if (lodUpgradeTimer !== null) window.clearTimeout(lodUpgradeTimer);
@@ -6201,6 +5939,7 @@ function routeFromMessage(m: {
 async function switchToImage(idx: number, saveTime = true) {
   if (idx < 0 || idx >= images.length) return;
 
+  cancelInactiveHostTransfers(images[idx].loadId);
   const prevHeader = header;
   const prevSliceIdx = { ...sliceIdx };
 
@@ -6265,6 +6004,7 @@ async function switchToImage(idx: number, saveTime = true) {
   viewState.sagittal = { zoom: 1, panX: 0, panY: 0 };
   viewState.mip = { rot: MIP_IDENTITY.slice() };
   if (!img.data) {
+    requestNavigationGrid();
     if (
       img.previewIndex &&
       timeIdx === 0 &&
@@ -6477,7 +6217,7 @@ function primeSliceFramesFromPreview(img: VolumeImage): void {
 async function loadNewImage(url: string, name: string, _gz: boolean, _remote?: boolean, newDirectUrl?: string) {
   rememberTime();
   volumeRaycaster?.clearVolume();
-  for (const axis of ['axial', 'coronal', 'sagittal'] as Axis[]) glRenderers[axis]?.clearVolume3D();
+  sliceGL?.clearVolume3D();
   hideLowResBadge();
   exitCompareMode();
   clearPreviousView();
@@ -6552,9 +6292,6 @@ const interactionHost: InteractionHost = {
   },
   get perfProfile() {
     return perfProfile;
-  },
-  get sliceRenderCache() {
-    return sliceRenderCache;
   },
   get registration() {
     return registration;
@@ -6658,6 +6395,16 @@ const interactionHost: InteractionHost = {
   set timeIdx(v) {
     if (v === timeIdx) return;
     timeIdx = v;
+    if (mipInitialized) {
+      cancelProjection();
+      const canvas = canvases.mip;
+      canvas.getContext('2d')?.clearRect(0, 0, canvas.width, canvas.height);
+    }
+    requestNavigationGrid();
+    if (!volumeData && !images[activeImageIdx]?.navigation && hostSliceMode) {
+      const label = canvases.mip.parentElement?.querySelector('.vi');
+      if (label) label.textContent = enableLOD ? 'Waiting for 3D preview · click to load' : 'Click to load 3D';
+    }
     measureClickPending = measureDragStart = null;
     if (header && volumeData && renderMode === 'volume' && volumeRaycaster && volumeHasTimepoint(v)) {
       const { nx, ny, nz } = header,

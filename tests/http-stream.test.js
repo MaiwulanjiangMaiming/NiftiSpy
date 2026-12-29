@@ -6,9 +6,10 @@ const path = require('node:path');
 const http = require('node:http');
 const zlib = require('node:zlib');
 const esbuild = require('esbuild');
+const scratch = require('./helpers/test-scratch')();
 
 const ROOT = path.join(__dirname, '..');
-const OUTFILE = path.join(ROOT, 'dist', 'httpStream.node.cjs');
+const OUTFILE = path.join(scratch.dir, 'httpStream.node.cjs');
 
 const VSCODE_STUB = `
   export const env = { remoteName: undefined };

@@ -255,23 +255,64 @@ test('persistent slice frames retain exact dimensions and reject mixed factors/t
 });
 
 test('late orthogonal previews cannot override scrolling, file identity or full-volume completion', () => {
-  const planes = new Float32Array([1, 2, 3, 4]), updated = [];
-  const context = sourceRuntime('webview/viewer.ts', ['applyRemoteOrthoPreview'], {
-    volumeData: null, fullVolumeLoaded: false, fileUrl: 'current', remotePreviewToken: 'v1', timeIdx: 0, interactiveAxes: new Set(),
-    header: { nx: 2, ny: 2, nz: 2 }, toFloat32Array: a => a,
-    setCurrentSlice: (axis, data) => { updated.push(axis); context.currentSlices[axis] = { data }; },
-    sliceIdx: { axial: 0, coronal: 0, sagittal: 0 }, globalMin: 0, globalMax: 1,
-    images: [{}], activeImageIdx: 0, currentSlices: {}, updateSliderValues() {}, renderAllViews() {},
+  const planes = new Float32Array([1, 2, 3, 4]),
+    updated = [];
+  const context = sourceRuntime('webview/viewer.ts', ['applyRemoteOrthoPreview', 'rememberExactPreview'], {
+    volumeData: null,
+    fullVolumeLoaded: false,
+    fileUrl: 'current',
+    remotePreviewToken: 'v1',
+    timeIdx: 0,
+    interactiveAxes: new Set(),
+    header: { nx: 2, ny: 2, nz: 2 },
+    toFloat32Array: (a) => a,
+    setCurrentSlice: (axis, data) => {
+      updated.push(axis);
+      context.currentSlices[axis] = { data };
+    },
+    sliceIdx: { axial: 0, coronal: 0, sagittal: 0 },
+    globalMin: 0,
+    globalMax: 1,
+    images: [{}],
+    activeImageIdx: 0,
+    currentSlices: {},
+    updateSliderValues() {},
+    renderAllViews() {},
   });
-  const msg = { url: 'current', validationToken: 'v1', sliceIdx: { axial: 1, coronal: 1, sagittal: 1 }, axialSlice: planes, coronalSlice: planes, sagittalSlice: planes, globalMin: 1, globalMax: 4 };
-  context.applyRemoteOrthoPreview({ ...msg, url: 'other' }); assert.equal(updated.length, 0);
-  context.applyRemoteOrthoPreview({ ...msg, validationToken: 'old' }); assert.equal(updated.length, 0);
-  context.interactiveAxes.add('axial');context.applyRemoteOrthoPreview(msg);
-  assert.deepEqual(updated,['coronal','sagittal']);assert.equal(context.sliceIdx.axial,0);
-  updated.length=0;context.interactiveAxes.clear();
-  context.timeIdx=1;context.applyRemoteOrthoPreview(msg);assert.equal(updated.length,0);
-  context.timeIdx=0;context.applyRemoteOrthoPreview(msg);assert.equal(updated.length,3); assert.equal(context.sliceIdx.axial, 1);
-  context.volumeData = planes; context.fullVolumeLoaded = true; context.applyRemoteOrthoPreview(msg); assert.equal(updated.length, 3);
+  const msg = {
+    url: 'current',
+    validationToken: 'v1',
+    sliceIdx: { axial: 1, coronal: 1, sagittal: 1 },
+    axialSlice: planes,
+    coronalSlice: planes,
+    sagittalSlice: planes,
+    globalMin: 1,
+    globalMax: 4,
+  };
+  context.applyRemoteOrthoPreview({ ...msg, url: 'other' });
+  assert.equal(updated.length, 0);
+  context.applyRemoteOrthoPreview({ ...msg, validationToken: 'old' });
+  assert.equal(updated.length, 0);
+  context.interactiveAxes.add('axial');
+  context.applyRemoteOrthoPreview({ ...msg, scannedRows: 1 });
+  assert.equal(context.currentSlices.sagittal.approximate, true);
+  assert.equal(context.currentSlices.coronal.scannedRows, 1);
+  assert.equal(context.images[0].preview, undefined);
+  assert.deepEqual(updated, ['coronal', 'sagittal']);
+  assert.equal(context.sliceIdx.axial, 0);
+  updated.length = 0;
+  context.interactiveAxes.clear();
+  context.timeIdx = 1;
+  context.applyRemoteOrthoPreview(msg);
+  assert.equal(updated.length, 0);
+  context.timeIdx = 0;
+  context.applyRemoteOrthoPreview(msg);
+  assert.equal(updated.length, 3);
+  assert.equal(context.sliceIdx.axial, 1);
+  context.volumeData = planes;
+  context.fullVolumeLoaded = true;
+  context.applyRemoteOrthoPreview(msg);
+  assert.equal(updated.length, 3);
 });
 
 test('orthogonal reads keep one descriptor and bound scratch memory independently of volume depth', async t => {

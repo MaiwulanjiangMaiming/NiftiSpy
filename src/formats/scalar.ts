@@ -1,17 +1,20 @@
 import * as fs from 'fs';
 import * as zlib from 'zlib';
+import { promisify } from 'util';
 import type { NiiHeader } from '../nifti/headerParser';
 import {
   ensureLittleEndian,
-  fileStamp,
+  materializeVolume,
   readFileBytes,
   readRange,
   tempFilesFor,
   toU8,
   typedToU8,
-  writeTempVolume,
 } from './header';
 import type { ParsedVolume } from './types';
+
+const unzip = promisify(zlib.unzip);
+const inflate = promisify(zlib.inflate);
 
 const asciiTypes = {
   2: Uint8Array,
@@ -99,19 +102,25 @@ export async function readScalarVolume(source: ScalarSource): Promise<ParsedVolu
     return { header, rawData, detached };
   }
 
-  const bytes = await readRange(dataPath, start, encoding === 'raw' ? start + length : size);
-  let payload: Uint8Array;
-  if (encoding === 'ascii') payload = decodeAscii(bytes, header);
-  else if (encoding === 'gzip') {
-    payload = zlib.unzipSync(bytes, { maxOutputLength: skip + length }).subarray(skip);
-  } else if (encoding === 'zlib') {
-    payload = zlib.inflateSync(bytes, { maxOutputLength: length });
-  } else payload = bytes;
-  if (payload.length !== length) throw new Error('truncated voxel data');
-  if (encoding !== 'ascii' && swap) payload = ensureLittleEndian(payload, header.bytesPerVoxel);
+  async function decode() {
+    const bytes = await readRange(dataPath, start, encoding === 'raw' ? start + length : size);
+    let payload: Uint8Array;
+    if (encoding === 'ascii') payload = decodeAscii(bytes, header);
+    else if (encoding === 'gzip') {
+      payload = (await unzip(bytes, { maxOutputLength: skip + length })).subarray(skip);
+    } else if (encoding === 'zlib') {
+      payload = await inflate(bytes, { maxOutputLength: length });
+    } else payload = bytes;
+    if (payload.length !== length) throw new Error('truncated voxel data');
+    return encoding !== 'ascii' && swap ? ensureLittleEndian(payload, header.bytesPerVoxel) : payload;
+  }
   header.voxOffset = 0;
-  if (memory) return { header, rawData: toU8(payload), detached };
-  const stamp = await fileStamp(detached ? [filePath, dataPath] : [filePath]);
-  const file = await writeTempVolume(payload, stamp ? `scalar-v2:${encoding}:${stamp}` : undefined);
+  if (memory) return { header, rawData: toU8(await decode()), detached };
+  const file = await materializeVolume(
+    detached ? [filePath, dataPath] : [filePath],
+    'scalar-v2:' + encoding,
+    length,
+    decode,
+  );
   return { header, dataPath: file, detached, tempFiles: tempFilesFor(file) };
 }

@@ -29,6 +29,25 @@ export class VolumeCache {
   private head: LRUNode | null = null; // most recently used
   private tail: LRUNode | null = null; // least recently used
   private _totalBytes = 0;
+  private residentBytes = 0;
+
+  /** Reserve a bounded share for active random-access gzip readers. A
+   * concurrent scan must account for reservations which are still inflating. */
+  reserveScanMemory(bytes: number): (() => void) | undefined {
+    if (
+      !Number.isSafeInteger(bytes) ||
+      bytes <= 0 ||
+      this.residentBytes + bytes > Math.min(512 * 1024 ** 2, this.maxBytes / 2) ||
+      this.totalByteSize() + bytes > this.maxBytes
+    )
+      return;
+    this.residentBytes += bytes;
+    let held = true;
+    return () => {
+      if (held) this.residentBytes -= bytes;
+      held = false;
+    };
+  }
   // A typed-array view may pin a much larger allocation shared by several entries.
   private readonly backingRefs = new Map<ArrayBufferLike, number>();
 
@@ -139,13 +158,13 @@ export class VolumeCache {
   }
 
   totalByteSize(): number {
-    return this._totalBytes;
+    return this._totalBytes + this.residentBytes;
   }
 
   evictIfNeeded(): void {
     // Visit each entry at most once. Active volumes may exceed the budget on their own.
     let node = this.tail;
-    while (node && (this.map.size > this.maxEntries || this._totalBytes > this.maxBytes)) {
+    while (node && (this.map.size > this.maxEntries || this.totalByteSize() > this.maxBytes)) {
       const prev = node.prev;
       if (node.entry.activeWebviewId === null) {
         this.removeNode(node);
@@ -178,7 +197,7 @@ export class VolumeCache {
   getCacheInfo(): { entries: number; totalBytes: number; maxEntries: number; maxBytes: number } {
     return {
       entries: this.map.size,
-      totalBytes: this._totalBytes,
+      totalBytes: this.totalByteSize(),
       maxEntries: this.maxEntries,
       maxBytes: this.maxBytes,
     };

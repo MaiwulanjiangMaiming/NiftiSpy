@@ -2,6 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const esbuild = require('esbuild');
+const scratch = require('./helpers/test-scratch')();
 
 let parseNiiHeaderQuick;
 let parseNiiHeader;
@@ -11,7 +12,7 @@ let ready;
 async function load() {
   if (ready) return ready;
   ready = (async () => {
-    const outfile = path.join(__dirname, '..', 'dist', 'headerParser.node.cjs');
+    const outfile = path.join(scratch.dir, 'headerParser.node.cjs');
     await esbuild.build({
       entryPoints: [path.join(__dirname, '..', 'src/nifti/headerParser.ts')],
       bundle: true,
@@ -19,7 +20,7 @@ async function load() {
       format: 'cjs',
       outfile,
     });
-    const outfileWebview = path.join(__dirname, '..', 'dist', 'nii-parser.webview.cjs');
+    const outfileWebview = path.join(scratch.dir, 'nii-parser.webview.cjs');
     await esbuild.build({
       entryPoints: [path.join(__dirname, '..', 'webview/nii-parser.ts')],
       bundle: true,
