@@ -1,8 +1,19 @@
-# NiftiSpy
+<h1 align="center">
+  <img src="https://raw.githubusercontent.com/MaiwulanjiangMaiming/NiftiSpy/main/Icon.png" alt="NiftiSpy Logo" width="104" />
+  <br />
+  NiftiSpy
+</h1>
+
+<p align="center">
+  <a href="https://marketplace.visualstudio.com/items?itemName=MaiwulanjiangMaiming.niftispy"><img src="https://img.shields.io/badge/VS%20Code-Marketplace-007ACC" alt="VS Code Marketplace" height="20" /></a>
+  <a href="https://open-vsx.org/extension/maiwulanjiangmaiming/niftispy"><img src="https://img.shields.io/open-vsx/v/maiwulanjiangmaiming/niftispy?label=Open%20VSX&amp;color=5B4397" alt="Open VSX version" height="20" /></a>
+  <a href="https://github.com/MaiwulanjiangMaiming/NiftiSpy"><img src="https://img.shields.io/badge/GitHub-NiftiSpy-181717?logo=github" alt="GitHub repository" height="20" /></a>
+  <a href="https://github.com/MaiwulanjiangMaiming/NiftiSpy/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-MIT-278451" alt="MIT license" height="20" /></a>
+</p>
+
+<p align="center"><a href="https://github.com/MaiwulanjiangMaiming/NiftiSpy/blob/main/README.md">English</a></p>
 
 **在 VS Code 里直接查看本地或 Remote-SSH 服务器上的 NIfTI 和 NumPy 影像。** 点击一个体素，就能在三个切面定位它，切换时间帧观察变化，还能把处理结果叠到原图上。查看、测量和配准都不会改动源文件。
-
-[VS Code 扩展商店](https://marketplace.visualstudio.com/items?itemName=MaiwulanjiangMaiming.niftispy) · [Open VSX](https://open-vsx.org/extension/maiwulanjiangmaiming/niftispy) · [English](../README.md) · [GitHub](https://github.com/MaiwulanjiangMaiming/NiftiSpy)
 
 ![NiftiSpy 在轴位、冠状位和矢状位上叠加 T1 模板与灰质概率图，右下角为可旋转的 3D 投影](images/niftispy-overlay.png)
 

@@ -1,8 +1,19 @@
-# NiftiSpy
+<h1 align="center">
+  <img src="https://raw.githubusercontent.com/MaiwulanjiangMaiming/NiftiSpy/main/Icon.png" alt="NiftiSpy Logo" width="104" />
+  <br />
+  NiftiSpy
+</h1>
+
+<p align="center">
+  <a href="https://marketplace.visualstudio.com/items?itemName=MaiwulanjiangMaiming.niftispy"><img src="https://img.shields.io/badge/VS%20Code-Marketplace-007ACC" alt="VS Code Marketplace" height="20" /></a>
+  <a href="https://open-vsx.org/extension/maiwulanjiangmaiming/niftispy"><img src="https://img.shields.io/open-vsx/v/maiwulanjiangmaiming/niftispy?label=Open%20VSX&amp;color=5B4397" alt="Open VSX version" height="20" /></a>
+  <a href="https://github.com/MaiwulanjiangMaiming/NiftiSpy"><img src="https://img.shields.io/badge/GitHub-NiftiSpy-181717?logo=github" alt="GitHub repository" height="20" /></a>
+  <a href="https://github.com/MaiwulanjiangMaiming/NiftiSpy/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-MIT-278451" alt="MIT license" height="20" /></a>
+</p>
+
+<p align="center"><a href="https://github.com/MaiwulanjiangMaiming/NiftiSpy/blob/main/docs/README.zh-CN.md">中文指南</a></p>
 
 **Open NIfTI and NumPy volumes in VS Code, locally or over Remote-SSH.** Scroll through three linked views, follow a voxel across 4D frames, and overlay a result on the original scan. Your source files stay read-only.
-
-[VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=MaiwulanjiangMaiming.niftispy) · [Open VSX](https://open-vsx.org/extension/maiwulanjiangmaiming/niftispy) · [中文指南](docs/README.zh-CN.md) · [GitHub](https://github.com/MaiwulanjiangMaiming/NiftiSpy)
 
 ![NiftiSpy showing a gray matter map over a T1 template in the axial, coronal and sagittal views, with a rotatable 3D projection](docs/images/niftispy-overlay.png)
 
