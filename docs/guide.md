@@ -222,4 +222,4 @@ Optional Native Path
 - [ITK-SNAP](https://www.itksnap.org/) (GPL) informed the viewer’s coordinate transforms and anatomical direction labels through its `ImageCoordinateGeometry` and `GenericSliceModel` implementations.
 - [niivue](https://github.com/niivue/niivue) (BSD-2-Clause) inspired the NIfTI parsing and webview rendering architecture.
 
-[MIT license](../LICENSE) · NiftiSpy Contributors
+[MITNC-1.0 license](../LICENSE) · NiftiSpy Contributors

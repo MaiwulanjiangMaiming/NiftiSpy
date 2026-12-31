@@ -8,7 +8,7 @@
   <a href="https://marketplace.visualstudio.com/items?itemName=MaiwulanjiangMaiming.niftispy"><img src="https://img.shields.io/badge/VS%20Code-Marketplace-007ACC" alt="VS Code Marketplace" height="20" /></a>
   <a href="https://open-vsx.org/extension/maiwulanjiangmaiming/niftispy"><img src="https://img.shields.io/open-vsx/v/maiwulanjiangmaiming/niftispy?label=Open%20VSX&amp;color=5B4397" alt="Open VSX version" height="20" /></a>
   <a href="https://github.com/MaiwulanjiangMaiming/NiftiSpy"><img src="https://img.shields.io/badge/GitHub-NiftiSpy-181717?logo=github" alt="GitHub repository" height="20" /></a>
-  <a href="https://github.com/MaiwulanjiangMaiming/NiftiSpy/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-MIT-278451" alt="MIT license" height="20" /></a>
+  <a href="https://github.com/MaiwulanjiangMaiming/NiftiSpy/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="License: MITNC-1.0" height="20" /></a>
 </p>
 
 <p align="center"><a href="https://github.com/MaiwulanjiangMaiming/NiftiSpy/blob/main/docs/README.zh-CN.md">中文指南</a></p>
@@ -71,8 +71,12 @@ Start browsing while the volume loads. NiftiSpy caches recent slices and prefetc
 | [MatrixSpy](https://github.com/MaiwulanjiangMaiming/MatrixSpy) | Inspect MATLAB `.mat` files and export real-valued volumes as `.npy` to open in NiftiSpy. | [VS Code](https://marketplace.visualstudio.com/items?itemName=MaiwulanjiangMaiming.matrixspy) · [Open VSX](https://open-vsx.org/extension/maiwulanjiangmaiming/matrixspy) |
 | [Project Manager X Pro](https://github.com/MaiwulanjiangMaiming/Project-Manager-X) | Group workspaces by tag, switch projects and track tasks and milestones. | [VS Code](https://marketplace.visualstudio.com/items?itemName=MaiwulanjiangMaiming.project-manager-x) · [Open VSX](https://open-vsx.org/extension/maiwulanjiangmaiming/project-manager-x) |
 
----
+## License
 
-[MIT license](LICENSE) · [Acknowledgments](docs/guide.md#acknowledgments)
+Original work in this project is available under [MIT + NO CLAUDE (MITNC-1.0)](https://github.com/the-shop/mitnc/blob/v1.0/LICENSE). This license grants no rights to Anthropic, its affiliates or other excluded parties defined in Section 2. Independent users may choose their own tools for their own purposes.
+
+[Earlier releases](https://github.com/MaiwulanjiangMaiming/NiftiSpy/blob/f3ad8d152249458957abdd700103cf6bdcb83be6/LICENSE) retain their original terms. Third-party components keep their own licenses.
+
+[Full license](LICENSE) · [Acknowledgments](docs/guide.md#acknowledgments)
 
 Screenshots use the [ICBM 152 2009a T1 template and gray matter map from Nilearn](https://github.com/nilearn/nilearn/tree/main/nilearn/datasets/data). Copyright © 1993–2004 Louis Collins, McConnell Brain Imaging Centre, Montreal Neurological Institute, McGill University.

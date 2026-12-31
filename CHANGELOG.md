@@ -2,6 +2,11 @@
 
 All notable changes to NiftiSpy will be documented in this file.
 
+## [Unreleased]
+
+- Apply MIT + NO CLAUDE (MITNC-1.0) to original project material. Earlier releases and third-party components keep their existing licenses.
+- Restore the logo and store badges in both README languages.
+
 ## [3.4.1] - 2026-12-29
 
 - Open NPZ, NPY and other host-parsed volumes over the VS Code connection without waiting for port forwarding. For NPZ, prefer a matching array name, then a 3D volume over a thumbnail or affine matrix.
